@@ -88,7 +88,8 @@ if [ "$have_uv" = 1 ]; then
     echo "Package Guard: nothing was checked. Run once: uv python install $PG_PYTHON   then restart Claude Code." >&2
 else
     echo "Package Guard: no runner found. Needs uv on PATH (or a python3.11), and the hooks never install either." >&2
-    echo "Package Guard: nothing was checked. Install uv once, then restart Claude Code (the plugin then installs Python $PG_PYTHON itself):" >&2
+    # A file install has no SessionStart step, so step 2 is the person's there.
+    echo "Package Guard: nothing was checked. Once: 1. install uv (below)  2. run uv python install $PG_PYTHON (the plugin does this step itself)  3. restart Claude Code." >&2
     echo "Package Guard:   macOS or Linux:  curl -LsSf https://astral.sh/uv/$PG_UV_VERSION/install.sh | sh" >&2
     echo "Package Guard:   Windows:  powershell -ExecutionPolicy ByPass -c \"irm https://astral.sh/uv/$PG_UV_VERSION/install.ps1 | iex\"" >&2
 fi

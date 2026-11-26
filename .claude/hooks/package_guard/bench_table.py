@@ -34,6 +34,7 @@ class Verdict(NamedTuple):
     dev: bool = False      # setup requirements --dev
     code: str = ""         # the denial code of a refusal
     reason: str = ""
+    name: str = ""         # new-app: the name of the app it creates
 
 
 # -- what bench itself offers, by what it does ------------------------------------------------
@@ -96,8 +97,9 @@ RUNNERS = frozenset({"build", "watch"})
 
 _SPLIT = (
     "split it: (1) `git clone --origin upstream <url> apps/<app>` and `git -C apps/<app> checkout "
-    "--detach <40-hex commit>` (a git step Claude may run); (2) the user approves a baseline for it "
-    "(`cli.py baseline plan --app apps/<app>`, then the approval); (3) the user runs "
+    "--detach <40-hex commit>` (a git step Claude may run); (2) a baseline for it "
+    "(`cli.py baseline plan --app apps/<app>`: the plan approves a Frappe app's release under owner trust, "
+    "and the user approves any other); (3) the user runs "
     "`cli.py bench-config apply`; (4) `bench setup requirements <app>`, then `bench build --app <app>`. "
     "After `checkout --detach` the app is on no branch and every later `bench update` fails on it, "
     "so installs go through `bench setup requirements <app>`")
@@ -227,6 +229,10 @@ def classify(texts) -> Verdict:
 
 
 def _setup(args) -> Verdict:
+    # `--` ends the group's options and the subcommand follows it: `bench setup --
+    # requirements` runs `bench setup requirements`.
+    while args and args[0] == "--":
+        args = args[1:]
     if not args:
         return Verdict("inert", "setup")
     sub, rest = args[0], args[1:]
@@ -284,7 +290,7 @@ def _new_app(args) -> Verdict:
     if len(positional) != 1 or not _APP_NAME.match(positional[0]):
         return Verdict("refuse", "new-app", code="unsupported-form",
                        reason="`bench new-app` takes one app name (letters, digits, `_` and `-`)")
-    return Verdict("scope", "new-app", ("frappe",))
+    return Verdict("scope", "new-app", ("frappe",), name=positional[0])
 
 
 def _runner(verb, args) -> Verdict:

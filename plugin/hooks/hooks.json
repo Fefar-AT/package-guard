@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/pg-run\" \"${CLAUDE_PLUGIN_ROOT}/guard/package_guard/hook.py\" 2",
-            "_comment": "In the plugin this gate has onFailure: block (Claude Code 2.1.295+): a hook that times out, cannot start, or exits other than 0 or 2 blocks the command instead of letting it through. Older Claude Code ignores onFailure and a timeout lets the command through, so this ceiling is still a fail-open bound there. hook.py bounds its own work to stay under it: _REVIEW_BATCH new reviews per run within _REVIEW_BUDGET_SECONDS, with the arithmetic next to those constants. Change this and those together.",
+            "_comment": "This gate has onFailure: block (Claude Code 2.1.295+): a hook that times out, cannot start, or exits other than 0 or 2 blocks the command instead of letting it through. Claude Code before 2.1.295 does not honour onFailure and a timeout lets the command through, so this ceiling is still a fail-open bound there. hook.py bounds its own work to stay under it: _REVIEW_BATCH new reviews per run within _REVIEW_BUDGET_SECONDS, with the arithmetic next to those constants. Change this and those together.",
             "timeout": 300,
             "onFailure": "block"
           }

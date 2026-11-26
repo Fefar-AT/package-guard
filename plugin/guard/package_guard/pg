@@ -2,7 +2,8 @@
 # Package Guard's CLI for people, in their own terminal. Short enough to type,
 # or to copy out of a narrow terminal in one piece:
 #
-#   sh .claude/hooks/package_guard/pg mode warn --reason "<why>"
+#   sh .claude/hooks/package_guard/pg status
+#   sh .claude/hooks/package_guard/pg off 8h
 #
 # It runs cli.py through run.sh, so it gets the same Python 3.11 the hooks use,
 # and cli.py finds the project from its own location, so any directory works.

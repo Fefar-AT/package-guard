@@ -49,7 +49,21 @@ class PlanError(Exception):
 
 
 class BaseClash(PlanError):
-    """The plan cannot agree with an approved baseline of the same bench."""
+    """The plan cannot agree with an approved baseline of the same bench (`ids`)."""
+
+    def __init__(self, text, ids=()):
+        super().__init__(text)
+        self.ids = tuple(ids)
+
+
+class PlanDeadline(Exception):
+    """The plan ran out of time. Not a PlanError on purpose: the plan's fallbacks catch
+    PlanError to try another way, and a plan out of time must stop, not try again. `plan` turns it into
+    a PlanError with DEADLINE_TEXT."""
+
+
+DEADLINE_TEXT = (f"the plan did not finish within its {bl.BASELINE_PLAN_DEADLINE} s deadline and was stopped; "
+                 "nothing was written, run it again")
 
 
 # ---------------------------------------------------------------------------
@@ -68,28 +82,60 @@ class Seams:
       osv_vuln(id)          -> {"id", "severity"} or None
       git(args, cwd)        -> (returncode, stdout) for a read of a LOCAL repository
       now()                 -> datetime (UTC)
+      clock()               -> seconds, monotonic: what the plan's deadline is counted on
+
+    `plan` sets `deadline` (on `clock`) when it starts. Every seam call checks it first and raises
+    PlanDeadline once it has passed, and a real git or uv call runs for at most the time left.
     """
 
     def __init__(self, fetch=None, uv=None, uv_version=None, http_json=None, osv_batch=None,
-                 osv_vuln=None, git=None, now=None, git_local_ok=False, uv_cache_dir=None):
+                 osv_vuln=None, git=None, now=None, git_local_ok=False, uv_cache_dir=None, clock=None):
         self.git_local_ok = git_local_ok
         self.uv_cache_dir = uv_cache_dir
-        self.fetch = fetch or self._fetch
-        self.uv = uv or self._uv
-        self.uv_version = uv_version or self._uv_version
-        self.http_json = http_json or self._http_json
-        self.osv_batch = osv_batch or self._osv_batch
-        self.osv_vuln = osv_vuln or self._osv_vuln
-        self.git = git or run_git
+        self.clock = clock or time.monotonic
+        self.deadline = None
+        self.fetch = self._bounded(fetch or self._fetch)
+        self.uv = self._bounded(uv or self._uv)
+        self.uv_version = self._bounded(uv_version or self._uv_version)
+        self.http_json = self._bounded(http_json or self._http_json)
+        self.osv_batch = self._bounded(osv_batch or self._osv_batch)
+        self.osv_vuln = self._bounded(osv_vuln or self._osv_vuln)
+        self.git = self._bounded(git or self._git)
         self.now = now or (lambda: datetime.now(timezone.utc))
         self._tmp = []
+        self._fetched = {}
+
+    # -- the deadline ----------------------------------------------------------
+
+    def time_left(self, own=None):
+        """`own` (a call's own timeout), or less when the plan's deadline is nearer. PlanDeadline when it
+        has passed. No deadline set (outside `plan`): `own` unchanged."""
+        if self.deadline is None:
+            return own
+        left = self.deadline - self.clock()
+        if left <= 0:
+            raise PlanDeadline()
+        return left if own is None else min(own, left)
+
+    def _past_deadline(self):
+        return self.deadline is not None and self.clock() >= self.deadline
+
+    def _bounded(self, call):
+        def bounded(*args, **kwargs):
+            self.time_left()
+            return call(*args, **kwargs)
+        return bounded
 
     # -- real implementations ------------------------------------------------
 
     def _fetch(self, url):
-        directory = tempfile.mkdtemp(prefix="pg-baseline-")
-        self._tmp.append(directory)
-        return GitFetch(url, directory, self.git, allow_local=self.git_local_ok)
+        # One partial clone per repository for the life of these seams: a plan reads the same remote for
+        # the app, its mates, git sources and a second resolution (`plan`), and each fetch is the slow part.
+        if url not in self._fetched:
+            directory = tempfile.mkdtemp(prefix="pg-baseline-")
+            self._tmp.append(directory)
+            self._fetched[url] = GitFetch(url, directory, self.git, allow_local=self.git_local_ok)
+        return self._fetched[url]
 
     def _uv(self, args, cwd):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("UV_", "PIP_"))}
@@ -99,9 +145,20 @@ class Seams:
         env["UV_HTTP_TIMEOUT"] = "120"
         if self.uv_cache_dir:
             env["UV_CACHE_DIR"] = str(self.uv_cache_dir)
-        done = subprocess.run(["uv", *args], cwd=cwd, env=env, capture_output=True, text=True,
-                              timeout=bl.BASELINE_PLAN_DEADLINE)
+        try:
+            done = subprocess.run(["uv", *args], cwd=cwd, env=env, capture_output=True, text=True,
+                                  timeout=self.time_left(bl.BASELINE_PLAN_DEADLINE))
+        except subprocess.TimeoutExpired:
+            if self._past_deadline():
+                raise PlanDeadline() from None
+            raise
         return done.returncode, done.stdout, done.stderr
+
+    def _git(self, args, cwd=None):
+        result = run_git(args, cwd, timeout=self.time_left(bl.BASELINE_PLAN_DEADLINE))
+        if result[0] != 0 and self._past_deadline():
+            raise PlanDeadline()
+        return result
 
     def _uv_version(self):
         try:
@@ -114,6 +171,7 @@ class Seams:
     def _http_json(self, url):
         import vetting
         for attempt in range(4):
+            self.time_left()
             try:
                 return vetting._request_json(url)
             except vetting.ProviderError:
@@ -138,9 +196,10 @@ class Seams:
         for directory in self._tmp:
             shutil.rmtree(directory, ignore_errors=True)
         self._tmp = []
+        self._fetched = {}
 
 
-def run_git(args, cwd=None):
+def run_git(args, cwd=None, timeout=bl.BASELINE_PLAN_DEADLINE):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_TERMINAL_PROMPT"] = "0"
     # The user's own git configuration must not shape the fetch: an `insteadOf`
@@ -148,7 +207,7 @@ def run_git(args, cwd=None):
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     try:
-        done = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=bl.BASELINE_PLAN_DEADLINE)
+        done = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, f"git did not run: {exc}".encode()
     return done.returncode, done.stdout if done.returncode == 0 else done.stderr
@@ -595,7 +654,7 @@ def compile_set(seams, lines, git_inputs, python_version, exclude_newer, constra
     def run(annotate=False):
         inputs = lines + [g["line"] for g in git_inputs]
         input_path = Path(workdir) / f"{tag}.in"
-        input_path.write_text("\n".join(inputs) + "\n", encoding="utf-8")
+        input_path.write_text("\n".join(inputs) + "\n", encoding="utf-8", newline="\n")
         args = ["pip", "compile", "--no-build", "--universal", "--python-version", python_version,
                 "--exclude-newer", exclude_newer, "--no-header",
                 "--annotation-style=line" if annotate else "--no-annotate"]
@@ -603,7 +662,7 @@ def compile_set(seams, lines, git_inputs, python_version, exclude_newer, constra
             args += ["--exclude-newer-package", f"{package}={date}"]
         if applied:
             config_path = Path(workdir) / "legacy.uv.toml"
-            config_path.write_text(legacy.uv_config_text(applied), encoding="utf-8")
+            config_path.write_text(legacy.uv_config_text(applied), encoding="utf-8", newline="\n")
             args += ["--config-file", str(config_path)]
         else:
             args.append("--no-config")
@@ -611,11 +670,11 @@ def compile_set(seams, lines, git_inputs, python_version, exclude_newer, constra
             args += ["--cache-dir", str(seams.uv_cache_dir)]
         if constraint_text:
             constraint_path = Path(workdir) / f"{tag}.constraints"
-            constraint_path.write_text(constraint_text, encoding="utf-8")
+            constraint_path.write_text(constraint_text, encoding="utf-8", newline="\n")
             args += ["-c", str(constraint_path)]
         if overrides:
             override_path = Path(workdir) / f"{tag}.override"
-            override_path.write_text("".join(f'{n}; python_version < "0"\n' for n in overrides), encoding="utf-8")
+            override_path.write_text("".join(f'{n}; python_version < "0"\n' for n in overrides), encoding="utf-8", newline="\n")
             args += ["--override", str(override_path)]
         args.append(str(input_path))
         return seams.uv(args, str(workdir))
@@ -963,8 +1022,8 @@ def crosscheck_registry(seams, locks, deadline):
                                 f"({', '.join(sorted(d[:24] + '...' for d in digests))}); one identity has one artifact")
 
     def one(key):
-        if time.monotonic() > deadline:
-            raise PlanError("the plan ran past its deadline while reading the registry; run it again")
+        if seams.clock() > deadline:
+            raise PlanDeadline()
         return key, seams.http_json(registry_version_url(*key))
 
     mismatches, checked = [], 0
@@ -1070,30 +1129,66 @@ def _remote_url(app_dir):
 def plan(root, seams, app_dir=None, url=None, ref=None, base_ids=(), python_version=None, exclude_newer=None,
          dir_name=None, joint=None):
     """The proposal for the app at `app_dir` (its URL read from its remote) or at
-    `url` + `ref`. Returns {"document", "notes"}; raises PlanError.
+    `url` + `ref`. Returns {"document", "notes", "refs", "frappe_app", "replan"}; raises PlanError.
 
     A bench installs its upstream apps into one Python environment, so the plan resolves the app together
-    with the declared requirements of every other upstream app of the bench (`app_dir` finds them; an
-    import hands them as `joint`, the `{"git_url", "commit"}` the file recorded). Either planning order
-    then gives the same answer, and the document records what it was resolved with."""
-    deadline = time.monotonic() + bl.BASELINE_PLAN_DEADLINE
+    with the declared requirements of every other upstream app of the bench (`app_dir` finds them, at the
+    commits checked out; an import hands them as `joint`, the `{"git_url", "commit"}` the file recorded).
+    Either planning order then gives the same answer, and the document records what it was resolved with.
+
+    The approved baselines of the bench's other apps are constraints first, so a plan agrees with what is
+    approved when it can. When it cannot, they were resolved with other releases of the bench's apps (an
+    app moved since): the plan resolves the bench as it is now without them, and `replan` names each of
+    those baselines that disagrees with it, [{"app", "id", "clash"}], to be planned again. Nothing is
+    asked of anyone for that: a plan of each, approved, replaces it."""
+    deadline = seams.deadline = seams.clock() + bl.BASELINE_PLAN_DEADLINE
     try:
         owners, _hosts = bl.load_owners(root)
     except bl.BaselineError as exc:
         raise PlanError(str(exc)) from None
     import vetting
     try:
-        return _plan(root, seams, owners, deadline, app_dir, url, ref, base_ids, python_version, exclude_newer, dir_name,
-                     joint)
+        try:
+            result = _plan(root, seams, owners, deadline, app_dir, url, ref, base_ids, python_version, exclude_newer,
+                           dir_name, joint)
+        except BaseClash as clash:
+            if app_dir is None or not set(clash.ids) - set(base_ids):
+                raise
+            result = _plan(root, seams, owners, deadline, app_dir, url, ref, base_ids, python_version, exclude_newer,
+                           dir_name, joint, with_siblings=False)
+        result["replan"] = _disagreeing(root, result["document"], app_dir, owners)
+        return result
     except vetting.ProviderError as exc:
         raise PlanError(f"a registry or OSV did not answer ({exc}); nothing was written, run the plan again") from None
+    except PlanDeadline:
+        raise PlanError(DEADLINE_TEXT) from None
     finally:
+        seams.deadline = None
         seams.cleanup()
 
 
+def _disagreeing(root, doc, app_dir, owners) -> list:
+    """[{"app", "id", "clash"}] for each approved baseline of another app of the bench `app_dir` is in
+    whose pins `doc` disagrees with: the apps to plan again so the bench is one set."""
+    if app_dir is None:
+        return []
+    ids, _waiting = _bench_siblings(root, app_dir, doc["app"]["dir_name"], owners)
+    found = []
+    for bid in ids:
+        try:
+            other = bl.load(root, bid)
+        except bl.BaselineError:
+            continue
+        clash = joint_clash([other], doc["python"]["pins"])
+        if clash:
+            found.append({"app": other["app"]["dir_name"], "id": bid,
+                          "clash": [(n, mine, theirs) for n, mine, theirs, _b in clash]})
+    return found
+
+
 def _plan(root, seams, owners, deadline, app_dir, url, ref, base_ids, python_version, exclude_newer=None,
-          dir_name=None, joint=None):
-    notes = []
+          dir_name=None, joint=None, with_siblings=True):
+    notes, sibling_ids = [], ()
     if app_dir is not None:
         app_dir = Path(app_dir)
         if not app_dir.is_dir():
@@ -1117,10 +1212,23 @@ def _plan(root, seams, owners, deadline, app_dir, url, ref, base_ids, python_ver
     if app_dir is None:
         commit = fetched.resolve(ref)
     refs = fetched.reachable_refs(commit)
+    if not refs and app_dir is not None:
+        # Commits of the person's own on top of a release that change no manifest: the folder's dependency set
+        # is the release's, byte for byte, so the release is what is planned (and what the baseline names).
+        under, how = _release_under(root, seams, fetched, app_dir, git_url)
+        if under:
+            notes.append(f"apps/{Path(app_dir).name} is at {commit[:12]}, which is not upstream: commits of your own on "
+                         f"top of {how}. Its manifests are that release's, so this is that release's dependency set; "
+                         "it covers the folder for as long as they stay the release's.")
+            commit, refs = under, fetched.reachable_refs(under)
     if not refs:
         raise PlanError(f"commit {commit} is not in any branch or tag of {git_url}: a local commit or another "
-                        "repository's commit is not upstream, and has no baseline")
+                        "repository's commit is not upstream, and has no baseline"
+                        + (" (and no release under it has the folder's manifests: a commit of your own changed them). "
+                           "Tell the user." if app_dir is not None else ""))
     tree = fetched.tree(commit)
+    # A Frappe app at that commit has a `<module>/hooks.py`; read from the fetched commit, not the folder.
+    frappe_app = any(re.fullmatch(r"[^/]+/hooks\.py", path) for path in tree.paths())
     digests, problems = bl.discover_manifests(tree)
     if problems:
         raise PlanError("; ".join(problems))
@@ -1130,8 +1238,13 @@ def _plan(root, seams, owners, deadline, app_dir, url, ref, base_ids, python_ver
             raise PlanError("; ".join(local_problems))
         diffs = sorted(p for p in set(local) | set(digests) if local.get(p) != digests.get(p))
         if diffs:
+            changed = [p for p in diffs if p in digests]
+            restore = (f" If nothing of yours is in {'it' if len(changed) == 1 else 'them'} (bench's own `yarn install` "
+                       "rewrites an app's yarn.lock), put the release's files back and plan again: "
+                       f"`git -C apps/{Path(app_dir).name} checkout -- {' '.join(changed[:6])}`. If the change is yours, "
+                       "the app is no longer that release: tell the user.") if changed else ""
             raise PlanError(f"the working tree differs from {git_url}@{commit[:12]} in {', '.join(diffs[:6])}: "
-                            "a baseline names the commit, so the tree must be exactly it")
+                            "a baseline names the commit, so the tree must be exactly it." + restore)
     commit_date = fetched.commit_date(commit)
     declared = declared_python(tree, digests)
     name = declared.name or parts[1]
@@ -1144,12 +1257,15 @@ def _plan(root, seams, owners, deadline, app_dir, url, ref, base_ids, python_ver
     now_text = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     joint_items = [dict(item) for item in joint or ()]
     if app_dir is not None:
-        # A bench is one Python env: the approved baselines of its other apps are constraints of this plan,
-        # and the declared requirements of every other upstream app are resolved together with this one's.
-        siblings, _waiting = _bench_siblings(root, app_dir, dir_name, owners)
-        base_ids = tuple(dict.fromkeys([*base_ids, *siblings]))
+        # A bench is one Python env: the approved baselines of its other apps are constraints of this plan
+        # (unless they no longer can be, see `plan`), and the declared requirements of every other upstream
+        # app are resolved together with this one's.
+        if with_siblings:
+            siblings, _waiting = _bench_siblings(root, app_dir, dir_name, owners)
+            sibling_ids = tuple(s for s in siblings if s not in base_ids)
+            base_ids = tuple(dict.fromkeys([*base_ids, *siblings]))
         joint_items = _bench_joint_apps(root, seams, app_dir, dir_name, owners)
-    mates = [read_mate(seams, owners, item) for item in joint_items]
+    mates = [_read_mate_at(seams, owners, item) for item in joint_items]
     notes += [f"Resolved together with the declared requirements of {m['label']}, so planning the apps in "
               "either order gives the same packages." for m in mates]
     notes += [f"{m['label']} is at {m['commit']}, version {m['version'] or 'unknown'}, which is neither on its release "
@@ -1239,7 +1355,7 @@ def _plan(root, seams, owners, deadline, app_dir, url, ref, base_ids, python_ver
                                             for n, v, m in alone.pins])
             if not clash:
                 raise failure from None
-            raise BaseClash(clash_text(base_docs, clash)) from None
+            raise BaseClash(clash_text(base_docs, clash), {bid for _n, _m, _t, bid in clash}) from None
 
     held_by_tag = {}
 
@@ -1391,6 +1507,14 @@ def _plan(root, seams, owners, deadline, app_dir, url, ref, base_ids, python_ver
         all_git.append({k: item[k] for k in ("name", "owner", "repo", "commit")})
         needs.append({"name": item["name"], "commit": item["commit"],
                       "reason": "git source whose metadata uv cannot read without building it; built at install"})
+    # A git source uv read without building is built at install all the same: a git URL has no wheel. It is a
+    # build like the others, listed for the approval and named in the bench's build exemption.
+    for item in list(all_git):
+        key = (item["name"], item["commit"])
+        if key not in seen_git:
+            seen_git.add(key)
+            needs.append({"name": item["name"], "commit": item["commit"],
+                          "reason": "git source: a git URL has no wheel, so it is built at install"})
     for (n, v), item in sorted(registry.items()):
         needs.append({"name": n, "version": v, "sdist_sha256": item["sha256"],
                       "reason": ("transitive dependency with no wheel, set aside with an override; its sdist is built at install"
@@ -1415,7 +1539,7 @@ def _plan(root, seams, owners, deadline, app_dir, url, ref, base_ids, python_ver
                         "approve both; the app's own requirements need to change (a person decides that).")
     clash = joint_clash(base_docs, pins)
     if clash:
-        raise BaseClash(clash_text(base_docs, clash))
+        raise BaseClash(clash_text(base_docs, clash), {bid for _n, _m, _t, bid in clash})
     # Development dependencies: one more resolution, held to the runtime pins just decided.
     dev_names = sorted({n for n in (_line_name(l) for l in dev) if n} | {bl.normalize_py(g["name"]) for g in dev_git})
     dev_info = {"pinned": True, "names": dev_names, "reason": ""}
@@ -1423,6 +1547,10 @@ def _plan(root, seams, owners, deadline, app_dir, url, ref, base_ids, python_ver
         dev_pins, dev_pin_git, why = _resolve_dev(seams, owners, joint, held_by_tag.get("run", ""), constraint, own,
                                                   dev, dev_git, mate_dev, mate_dev_git, mate_constraints, pins,
                                                   base_docs)
+        if why and sibling_ids:
+            # Held to the other apps' approved pins, the development set does not resolve: they were
+            # resolved with other releases of the bench. Resolve the bench as it is now (see `plan`).
+            raise BaseClash(why, sibling_ids)
         if why:
             dev_info = {"pinned": False, "names": dev_names, "reason": why}
             notes.append("The development dependencies (" + ", ".join(dev_names[:6]) + (", ..." if len(dev_names) > 6 else "")
@@ -1478,7 +1606,7 @@ def _plan(root, seams, owners, deadline, app_dir, url, ref, base_ids, python_ver
     problems = bl.verify(sealed)
     if problems:
         raise PlanError("the plan produced a document it cannot read back: " + "; ".join(problems))
-    return {"document": sealed, "notes": notes}
+    return {"document": sealed, "notes": notes, "refs": refs, "frappe_app": frappe_app}
 
 
 def _held_text(result) -> str:
@@ -1500,8 +1628,9 @@ def _resolve_dev(seams, owners, joint, held_run, constraint, own, dev, dev_git, 
             check_git_source(seams, owners, item)
         result = joint(dev, dev_git, "dev", (constraint or "") + held_run or None, (own or "") + held_run or None,
                        "dev", mate_dev, mate_dev_git, mate_constraints)
-        if result.registry_builds or result.stripped_git:
-            names = sorted({b["name"] for b in result.registry_builds} | {g["name"] for g in result.stripped_git})
+        if result.registry_builds or result.stripped_git or result.git:
+            names = sorted({b["name"] for b in result.registry_builds} | {g["name"] for g in result.stripped_git}
+                           | {g[0] for g in result.git})
             return [], [], ("a development package has no wheel and would be built from source ("
                             + ", ".join(names) + "), and a baseline records source builds for the runtime set only.")
         have = {(p["name"], p["version"], p["markers"]) for p in pins if p["section"] == "run"}
@@ -1601,28 +1730,69 @@ def release_of(fetched, commit, version) -> str:
 
 
 def _bench_joint_apps(root, seams, app_dir, dir_name, owners) -> list:
-    """[{git_url, commit, dir_name}] for each other upstream app of the bench `app_dir` is in: the ones an
-    approved baseline covers (the commit it names) and the ones with none (their checkout's commit)."""
+    """[{git_url, commit, dir_name, fallback}] for each other upstream app of the bench `app_dir` is in, at
+    the commit checked out: every plan of the bench then reads the same releases, so their pins agree. An
+    app an approved baseline covers whose checkout cannot be read is read at the baseline's commit; when
+    its checkout is not upstream, `fallback` is that commit (its manifests are the same)."""
     import bench_config
     bench = bench_config.bench_root(Path(app_dir).resolve())
     if bench is None:
         return []
     covered, uncovered = bl.baselines_for_bench(root, bench)
-    found = [{"git_url": doc["app"]["git_url"], "commit": doc["app"]["commit"], "dir_name": name}
-             for name, doc in sorted(covered.items()) if name != dir_name and doc.get("kind") == "upstream"]
-    for name in sorted(uncovered):
+    found = []
+    for name in sorted(set(covered) | set(uncovered)):
         app = Path(bench) / "apps" / name
-        if name == dir_name or bl.app_origin_owner(app) not in owners:
+        doc = covered.get(name)
+        if name == dir_name or (doc.get("kind") != "upstream" if doc else bl.app_origin_owner(app) not in owners):
             continue
-        url = _remote_url(app)
+        url = doc["app"]["git_url"] if doc else _remote_url(app)
         code, out = seams.git(["rev-parse", "HEAD"], str(app))
         commit = out.decode().strip() if code == 0 else ""
+        if doc is not None:
+            commit = commit if bl._COMMIT.match(commit) else doc["app"]["commit"]
+            found.append({"git_url": url, "commit": commit, "dir_name": name,
+                          "fallback": doc["app"]["commit"] if commit != doc["app"]["commit"] else None})
+            continue
         if url is None or not bl._COMMIT.match(commit):
             raise PlanError(f"apps/{name} is an upstream app of this bench, but its remote or its commit cannot be "
                             f"read ({out.decode(errors='replace').strip()[:100] if code != 0 else 'no remote'}), so "
                             "this plan cannot resolve the app together with it. Nothing was written.")
-        found.append({"git_url": url, "commit": commit, "dir_name": name})
+        found.append({"git_url": url, "commit": commit, "dir_name": name, "fallback": None})
     return found
+
+
+def _release_under(root, seams, fetched, app_dir, git_url) -> tuple:
+    """(commit, words) of the upstream release a folder at a local commit is built on, when the folder's
+    manifests are exactly that release's: the commit of an approved baseline of the folder's repository
+    with the folder's digests, else the commit of the nearest tag (`git describe`). (None, "") when none."""
+    local, problems = bl.discover_manifests(bl.FsTree(app_dir))
+    if problems:
+        return None, ""
+    candidates = [(doc["app"]["commit"], f"{doc['app']['commit'][:12]} (the commit of {doc['id']})")
+                  for doc in bl.load_approved(root)[0]
+                  if doc["app"]["git_url"] == git_url and {m["path"]: m["sha256"] for m in doc["manifests"]} == local]
+    code, out = seams.git(["describe", "--tags", "--abbrev=0"], str(app_dir))
+    tag = out.decode(errors="replace").strip() if code == 0 else ""
+    if _REF.match(tag or "-") and ".." not in tag:
+        try:
+            candidates.append((fetched.resolve(tag), f"the release {tag}"))
+        except PlanError:
+            pass
+    for candidate, words in candidates:
+        if fetched.reachable_refs(candidate) and bl.discover_manifests(fetched.tree(candidate)) == (local, []):
+            return candidate, words
+    return None, ""
+
+
+def _read_mate_at(seams, owners, item):
+    """`read_mate` at the checked-out commit, or at the commit of the baseline that covers the app when the
+    checkout is not upstream (a local commit on top of a release that changes no manifest)."""
+    try:
+        return read_mate(seams, owners, item)
+    except PlanError:
+        if not item.get("fallback"):
+            raise
+        return read_mate(seams, owners, dict(item, commit=item["fallback"]))
 
 
 def conflict_text(conflicts) -> str:
@@ -1655,15 +1825,11 @@ def clash_text(base_docs, clash) -> str:
     lines = [f"{n}: this app's requirements resolve it to {mine}, but {bid} (apps/{names[bid]}) pins {theirs}"
              for n, mine, theirs, bid in clash[:8]]
     ids = sorted({bid for _n, _m, _t, bid in clash})
-    return ("no joint resolution with the approved baselines of this bench: " + "; ".join(lines)
+    return ("no joint resolution with the baselines named as its base: " + "; ".join(lines)
             + (f"; and {len(clash) - 8} more" if len(clash) > 8 else "")
             + ". A bench is one Python environment, so its baselines must agree on every shared package. "
-            "Nothing was written. " + ", ".join(ids) + (" was" if len(ids) == 1 else " were")
-            + " resolved on its own or at another commit, before this app was taken into account. Ask the user to "
-            "revoke " + ("it" if len(ids) == 1 else "them") + " (`baseline revoke`) and plan the apps again: a plan "
-            "now resolves an app together with the declared requirements of every other upstream app in the bench, "
-            "so the order does not matter. If a plan still fails after that, the apps' own requirements cannot be "
-            "installed together, and the error says which packages.")
+            "Nothing was written. Plan the app without `--base`: a plan of an app in the bench is resolved with "
+            "the bench's other apps as they are checked out, and names the approved baselines to plan again.")
 
 
 MAX_BUILD_ROUNDS = 6

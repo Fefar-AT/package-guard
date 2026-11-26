@@ -43,6 +43,16 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
    packages one at a time. Do not pin versions from memory — leave them
    unpinned so the review resolves the current version from the registry.
 
+   **Ask once, at the start.** Before you write code, list every package the
+   task needs and run that one install as your first package command (create
+   the project first if there is none). A command with any open review
+   installs nothing, so this costs nothing, and the user answers one prompt
+   early instead of being interrupted halfway. A package you find you need
+   later costs the user one more prompt. When the packages need two commands
+   (`uv add` and `uv add --dev`, or npm and uv in one task), run both before
+   any approve: each is refused and opens its reviews, and you then approve
+   the ids of both together.
+
 2. **On `PACKAGE_GUARD_REVIEW_REQUIRED`: STOP running install commands.**
    The denial lists one `review_id` per package, each with a reputation line.
    - `reputation: established` — either a current user catalog identity and
@@ -63,10 +73,13 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
      flight. Retrying the install before the review is closed just returns
      the same review ids.
 
-   Handle both kinds in the same denial in parallel: approve the established
-   ids first, then wait for the vetter on the rest. The hook refuses approve
-   for an unresolved id until the vetter's report is in, and accepts an
-   established id without one.
+   With both kinds in the same denial, ask the user once: start the vetter,
+   wait for its report, then put the established ids and the `RECOMMEND` ids
+   in ONE approve (step 3). Do not approve the established ids on their own
+   first; that costs the user a second prompt. With only established ids,
+   approve them right away. The hook refuses approve for an unresolved id
+   until the vetter's report is in, and accepts an established id without
+   one.
 
 3. **Act on the subagent's verdicts.** Present them to the user concisely:
    one line per package — its `VERDICT`, confidence, every red-flag code and
@@ -79,7 +92,8 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
    or approve only if the user needs this exact package. Never suggest
    approving it outright; say no more for it than the permission prompt does.
    - **Approve the recommended ids first.** Run ONE approve command with every
-     `RECOMMEND` id together (the established ids were approved in step 2).
+     `RECOMMEND` id together, and with them every established id of the same
+     denial that is still waiting (step 2), so the user answers one prompt.
      Copy it **verbatim from the denial message** — it gives an absolute path
      to `cli.py`, so it works from any directory — with the ids filled in:
      `uv run --no-project --no-config --no-python-downloads <ABSOLUTE>/.claude/hooks/package_guard/cli.py approve <id> <id> ...`
@@ -92,6 +106,12 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
      human prompt. Claude Code will show the user a permission prompt that
      lists the packages and says in plain words why they are recommended.
      Never bypass it.
+     Every Package Guard command that changes something runs alone like this.
+     Only `show`, `baseline list`, `baseline show`, `baseline export`,
+     `baseline trust`, `git-owners list` and `bench-config check` may
+     be followed by `;`, `&&` or `|` and one of `ls`, `cat`, `grep`, `head`,
+     `tail`, `wc` or `jq` (`cli.py baseline list | tail`); run `status` and
+     `env` alone, and nothing may come before a guard command, not even `cd`.
      One approve takes at most 12 ids. With more, run one approve per group
      of 12, one after another, each as its own command.
    - **Then the `NEEDS_HUMAN_REVIEW` ids, in a separate approve.** After the
@@ -153,9 +173,18 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
    recommended one first.
    Act on them; do not treat them as a harness block.
 
-5. **After approval, retry with the exact versions** given in the report's
-   `retry` line (for example `npm install react@19.1.0 vite@6.3.5`). The hook
-   allows exact vetted versions without further prompts. The pinned retry is
+5. **After approval, retry with the exact versions** the report gives: run its
+   `retry` line exactly as printed, with nothing changed or dropped (for
+   example `npm install react@19.1.0 vite@6.3.5`). It installs the approved
+   version where your command would have: with the same installer and
+   environment for a package you named (`env/bin/pip install tabulate==0.9.0`,
+   `bench pip install ...`, `uv pip install ... --python env/bin/python`,
+   `npm install jest@29.7.0 -D`), and, when the review came from installing a
+   whole manifest, that same install again (`bench setup requirements`,
+   `uv sync --locked`, `pnpm install --frozen-lockfile --ignore-scripts`),
+   including any `cd <folder> &&` in front of it. Do not swap in a bare `pip`
+   or another manager. The hook allows exact vetted versions without further
+   prompts. The pinned retry is
    the **next package command you run** — not something to come back to after
    the next question, and not something a vetter wait excuses. An approval you
    did not spend leaves the package uninstalled: never report a package as
@@ -197,23 +226,48 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
    command (run it as its own command first), and a package name built from a
    variable or glob (name the exact package and version).
 
+   **Only a plain install skips the user's prompt.** The hook lets a vetted
+   install through by itself only when everything else on the line is one of
+   `ls`, `cat`, `grep`, `head`, `tail`, `wc` or `jq`, joined by `;`, `&&`, `||` or
+   `|`, with no redirect but `2>&1` or `>/dev/null`: `npm install x@1.2.3 2>&1 |
+   tail` passes. A `VAR=value` in front passes only for a setting of that
+   installer the guard knows as safe (`npm_config_ignore_scripts=true npm ci`,
+   `UV_LOCKED=1 uv sync`, `YARN_IGNORE_SCRIPTS=true yarn install`). Anything else
+   on the line (`echo`, `CI=1` or `PATH=...` in front, `env`, `export`, `time`,
+   `sudo`, a subshell, a `&`) leaves the line to the user's normal permission
+   prompt, even when every package on it is vetted. To have a vetted install go
+   through without that prompt, run it as its own command.
+
    `pipx`, `poetry`, `conda`, `corepack` and Yarn Plug'n'Play are
    **refused by the hook**, not merely discouraged in this file. Yarn Classic
    (v1) and Frappe's `bench` are gated, not refused. Open Claude at the bench
    folder, not inside an app. In a bench:
    - `bench setup requirements`, `bench update --requirements`,
      `bench new-app`, `bench build` and `bench update --patch --build` run only
-     when every upstream app (`frappe`, `erpnext`, `hrms`) has a baseline the
-     user approved and the guard's installer files hold. Otherwise the denial
+     when every upstream app (`frappe`, `erpnext`, `hrms`) has an approved
+     baseline and the guard's installer files hold. Otherwise the denial
      (`PACKAGE_GUARD_BASELINE_REQUIRED` or `PACKAGE_GUARD_BENCH_CONFIG`) names the
-     command: run the `baseline plan` it gives, then ask the user to approve the
-     proposal in their own terminal. `bench-config apply` is a command you run
+     command: run the `baseline plan` it gives. For a Frappe app under owner
+     trust the plan approves itself: tell the user in one line which app and
+     commit, then run the bench command again. Otherwise ask the user to approve
+     the proposal in their own terminal. `bench-config apply` is a command you run
      as the denial words it; the user answers its prompt. You never run
-     `baseline approve` or `git-owners add`; do not retry or reword them.
-   - Your own app's packages are reviewed one by one, like any project; a
-     requirement that names an app of the bench (`frappe`, `erpnext`) is local
-     code and is refused whatever the index offers; never edit the file to get
-     past it, tell the user.
+     `baseline approve`, `baseline trust on` or `git-owners add`; do not retry or
+     reword them.
+   - Your own app's packages are reviewed one by one, like any project. bench
+     has no add command: to add one, declare it in that app's own
+     `pyproject.toml` `dependencies` (this is the gated path, not a hand edit
+     around it), then run `bench setup requirements`: the denial reviews each new
+     package, and its `retry` line is that same `bench setup requirements`, not a
+     `pip install`. After the approval run it again; if it is refused with
+     `PACKAGE_GUARD_BENCH_CONFIG`, run the `bench-config apply` it names (it pins
+     the approved release), then `bench setup requirements` once more. A package the
+     bench's approved baselines already pin (`requests`, `flit_core`) is not
+     reviewed again; a range that excludes that release is refused. Never edit
+     an upstream app's files (`frappe`, `erpnext`). A requirement that names an
+     app of the bench (`frappe`, `erpnext`) is local code and is refused
+     whatever the index offers; never edit the file to get past it, tell the
+     user.
    - `bench init`, `get-app`, `switch-to-branch`, `setup env`, `migrate-env`, a
      plain `update`, and the system installers (`bench install`,
      `setup production`, `setup role`) stay the user's: tell them, do not look
@@ -262,7 +316,11 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
      an exact `<pkg>@<version>` and are reviewed like `npx` (`--no-install`
      counts only before the package name). `pnpm run|exec|test|start`,
      `bun run|test|<file>` and `yarn run` run project code: read what they run
-     first (as for `npm run`). Use `yarn run <script>`, never `yarn <script>`.
+     first (as for `npm run`). `pnpm exec` runs any command on PATH, so
+     `pnpm exec npm install …` is refused: run the install as its own command. `pnpm <script>` and `yarn <script>` (Yarn
+     Berry) count as that `run` only when package.json has the script and the
+     word is not one of the manager's own commands; otherwise, and always for
+     Bun, write `run` (`bun run build`: `bun build` is Bun's bundler).
      A Bun run cannot share a command with anything that could change
      `node_modules`. With no `node_modules`, Bun installs what a file imports
      at run time, and Yarn needs an install state, so run `bun install` /
@@ -272,11 +330,12 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
      command first), and every alternate-registry or config flag. Verbs that
      run, publish or fetch code outside the gate: pnpm `init`, `link`,
      `rebuild`, `approve-builds`, `import`, `self-update`, `env`, `deploy`,
-     `pack`, `publish`, `patch`, `store add`; Bun `create`, `init`, `build`,
+     `pack`, `publish`, `patch`, `store add`; Bun `init`, `build`,
      `upgrade`, `pm trust|cache|pack`, `patch`; Yarn `exec`, `set`,
      `workspace(s)`, `create`, `init`, `upgrade`, `global`, `npm publish`,
      `pack`, `patch`, `plugin`, `constraints`, `rebuild`, `unplug`, `node`.
-     `pnpm create <x>@<exact>` is reviewed like `npm init`.
+     `pnpm create <x>@<exact>` and `bun create <x>@<exact>` are reviewed like
+     `npm init` (a GitHub, URL or local-path template stays refused).
    - Missing or stale lock. The remedies install nothing and are always
      allowed: `pnpm install --lockfile-only --ignore-scripts`,
      `bun install --lockfile-only --ignore-scripts`, or
@@ -312,13 +371,18 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
 
    One run reviews at most 20 new packages — named on the command line or
    declared by the manifest — within a time budget, and says how many it
-   deferred. Approve what was reviewed, then re-run the same install: reviews
-   already opened are reused, so every run makes progress.
+   deferred. When some were deferred, re-run the same install before you
+   approve anything, until none is deferred: reviews already opened are
+   reused, so every run makes progress, and the user then answers for all of
+   them together.
    `PACKAGE_GUARD_REVIEW_BUDGET` means nothing finished in time — re-run;
    never work around it.
 
-   To install into a subdirectory, `cd` there in its own command first;
-   `npm install --prefix <dir>` is refused.
+   To install into a subdirectory, write `cd <folder> && <install>` on one
+   line: the `cd` first, one existing folder inside the project written out in
+   full, then `&&`. The guard reads that folder's manifest. Any other directory
+   change beside an install (`;`, a second `cd`, `pushd`, a variable, a folder
+   outside the project) and `npm install --prefix <dir>` are refused.
 
 7. **You cannot end your turn with an open review — unless a vetter is
    running.** A Stop hook blocks stopping while any of this session's reviews
@@ -350,14 +414,31 @@ own reputation facts instead.
 - describe any package as "safe". The guard checked evidence; it did not
   establish safety.
 
+**A Frappe bench's environment belongs to the user.** A bench is `test` (several
+developers may share it) unless the user declared it `dev` (theirs alone, such as
+an sbx VM); `cli.py env` shows which. In `test` you run no `bench` or frappe
+command at all, read-only ones included; in `dev` you run them (an app's own
+bench commands too; the package rules still apply to the rest), except the
+destructive ones (`drop-site`, `uninstall-app`, `install-app`, `trim-database`,
+`trim-tables`, `reinstall`, `restore`, `partial-restore`,
+`remove-from-installed-apps`, `bench drop`, `bench remove-app` / `rm`,
+`new-site --force`), which are the user's everywhere. Each refusal is
+`PACKAGE_GUARD_BENCH_HUMAN_ONLY`: give the user the exact command from it to run
+themselves, and do not try another route (another wrapper, `python -m
+frappe.utils.bench_helper`, the database or the processes directly). On a `test`
+bench, read what you need from the files under `sites/` instead. You may run
+`cli.py env` and `cli.py env test`; `env dev` is the user's, in their own terminal,
+and only for a bench that is theirs alone. No mode changes any of this.
+
 **The mode belongs to the user.** Package Guard runs in `enforce`, `warn` or
-`off` (`cli.py mode` shows which, and why). Never change the mode unless the
-user asks. You may run `cli.py mode` and `cli.py mode enforce [--project]`.
-`mode warn` and `mode off` from you are refused
-(`PACKAGE_GUARD_MODE_HUMAN_ONLY`) and need a terminal: when the user wants the
-guard down, give them the short `sh .claude/hooks/package_guard/pg …` command
-from the denial, to run in a separate terminal window in the project folder,
-not with `!`. Never run `pg` yourself; it is refused. In `warn`, a refusal arrives as a warning and the
+`off` (`cli.py status` shows which, and why). Never change the mode unless the
+user asks. You may run `cli.py status` and `cli.py on [--team]` (the older
+`cli.py mode` and `cli.py mode enforce [--project]` still work). `warn` and
+`off` from you are refused (`PACKAGE_GUARD_MODE_HUMAN_ONLY`) and need a
+terminal: when the user wants the guard down, give them the short
+`sh .claude/hooks/package_guard/pg off` or `pg warn` command from the denial (it
+asks them for a reason), to run in a separate terminal window in the project
+folder, not with `!`. Never run `pg` yourself; it is refused. In `warn`, a refusal arrives as a warning and the
 user's own permission prompt still decides; follow this protocol anyway. When
 `enforce` returns, packages that arrived while it was down become open
 findings; handle them like any other.
@@ -368,7 +449,9 @@ script all take their commands from a file, so the recognizer sees the outer
 verb and nothing else. `pnpm run`, `pnpm exec`, `bun run`, `bun <file>`,
 `bun test` and `yarn run` are the same kind of executor. Before running one, read the script body — the `scripts`
 block of `package.json`, the Makefile or justfile target, the shell script — and
-follow it into whatever it calls. If anything it runs acquires a package, run
+follow it into whatever it calls. Words after a script's name are appended to its
+body, so with them the hook reads the body itself: `pnpm run go cowsay` with
+`"go": "npx"` is refused, as is a script it cannot read. If anything it runs acquires a package, run
 that acquisition as its own bare command first, so the gate sees it. The disk
 reconciliation layer will report the package afterwards either way, but only
 once it is already installed. A script such as `"serve": "npx serve site"`

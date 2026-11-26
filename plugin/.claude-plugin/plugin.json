@@ -1,6 +1,6 @@
 {
   "name": "package-guard",
-  "version": "1.12.2",
+  "version": "1.12.6",
   "description": "Gates every package install behind human approval.",
   "author": {
     "name": "Fefar-AT"

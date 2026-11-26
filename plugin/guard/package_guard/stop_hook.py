@@ -236,18 +236,25 @@ def asked_the_user(event: dict, pending, findings) -> bool:
     That is route (c) of the block message, taken. Blocking it would push an
     agent that had already asked to ask again until the cap released it. A
     package is asked about when one sentence names its `name@version` as a
-    whole token and contains `?` (`transcript.asks_about`). Anything less -- a
-    statement that it will wait, even one followed by an unrelated question,
-    one package of two, a longer version that merely starts with the pending
-    one -- is still pushed.
+    whole token and contains `?` (`transcript.asks_about`), or when a question
+    that asks a decision about it (approve, install, review, ...) and points back
+    at it (`it`, `them`, its bare name, ...) follows the sentences that name it,
+    in the same paragraph or the one before (`transcript.asked_after`); with
+    more than one open package, `it` covers only the one named last. A `?` in
+    code or a link asks nothing. Anything less -- a statement that it
+    will wait, even one followed by an unrelated question, one package of two,
+    a longer version that merely starts with the pending one -- is still pushed.
     """
     text = event.get("last_assistant_message")
     if not isinstance(text, str) or not text:
         text = transcript.final_text(event.get("transcript_path"))
     if not text or "?" not in text:
         return False
-    names = [r["resolved_identity"] for r in pending] + list(findings)
-    return all(transcript.asks_about(text, f"{n['name']}@{n['version']}") for n in names)
+    names = ([(r["resolved_identity"], r.get("review_id")) for r in pending]
+             + [(f, None) for f in findings])
+    labels = [(f"{n['name']}@{n['version']}", rid) for n, rid in names]
+    after = transcript.asked_after(text, labels)
+    return all(transcript.asks_about(text, label, rid) or label in after for label, rid in labels)
 
 
 # ---------------------------------------------------------------------------
@@ -275,10 +282,16 @@ def _relaunch_line(vetters) -> str:
     return ""
 
 
+def _labels(identities) -> str:
+    """`name@version`, comma-separated: what a question must name."""
+    return ", ".join(f"{i['name']}@{i['version']}" for i in identities)
+
+
 def render_block(pending, nag: int, root, vetters=None) -> str:
     """The block message. `vetters` is `vetter_status(...)`, or None when the
     transcript could not be read."""
     ids = " ".join(r["review_id"] for r in pending)
+    pending_identities = [r["resolved_identity"] for r in pending]
     lines = [
         f"PACKAGE_GUARD_PENDING_REVIEWS ({nag}/{MAX_NAGS}): you cannot stop yet — "
         f"{len(pending)} package review(s) opened this session are unresolved."
@@ -299,7 +312,7 @@ def render_block(pending, nag: int, root, vetters=None) -> str:
         f"{store.cli_command(root, 'decline', '<ids>')} -- a permission prompt, permanent -- "
         "and tell the user why.",
         "  (c) you are blocked and need the user's decision: ask them a direct question "
-        "naming the package(s) — do not end the turn silently.",
+        f"that names {_labels(pending_identities)} — do not end the turn silently.",
         "A review answered by approving another version or the vetter's alternative is "
         "already settled; it needs nothing.",
         "Run the guard CLI exactly as written: a simple standalone command, no `cd`, no `&&`.",
@@ -383,8 +396,8 @@ def evaluate(event: dict, root) -> str | None:
                 f"({nag}/{MAX_NAGS}) you cannot stop yet — {len(findings)} direct "
                 "dependenc" + ("y is" if len(findings) == 1 else "ies are") +
                 " installed that no human approved. Review or remove before ending the turn; "
-                "if you cannot, ask the user a direct question naming the package(s) — do not "
-                "end the turn silently."
+                "if you cannot, ask the user a direct question that names "
+                + _labels(findings) + " — do not end the turn silently."
             ),
             declined_check=lambda identity: store.is_declined(root, identity),
         ))

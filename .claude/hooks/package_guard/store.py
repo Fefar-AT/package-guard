@@ -7,10 +7,12 @@ Standard library only.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import tempfile
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -108,7 +110,7 @@ def cli_path(root) -> str:
     return str(Path(root) / CLI_SUFFIX)
 
 
-# The command a PERSON types in their own terminal (`mode warn`, `mode off`).
+# The command a PERSON types in their own terminal (`pg warn`, `pg off`).
 # Short and relative so it survives being copied out of a narrow terminal in
 # one piece; run from the project folder. Claude never runs it: the hook
 # refuses the launcher (hook._LAUNCHER_HINT) and Claude uses cli_command.
@@ -118,7 +120,7 @@ HUMAN_CLI = "sh .claude/hooks/package_guard/pg"
 def human_command(root, subcommand: str, args: str) -> str:
     """A plugin has no project-local launcher, so it keeps the full form."""
     if plugin_mode():
-        return cli_command(root, subcommand, args)
+        return cli_command(root, subcommand, args).rstrip()
     return f"{HUMAN_CLI} {subcommand} {args}".rstrip()
 
 
@@ -169,7 +171,7 @@ def _atomic_write_json(path: Path, data) -> None:
         mode = _DEFAULT_FILE_MODE
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".json")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(data, handle, indent=2, sort_keys=False)
             handle.write("\n")
             handle.flush()
@@ -304,7 +306,7 @@ def vetted_artifacts(root: Path, identity: dict):
     (an approval made before digests were recorded, or an evidence gap)."""
     key = _identity_key(identity)
     for entry in load_vetted(root)["packages"]:
-        if _valid_entry(entry) and _identity_key(entry) == key:
+        if _valid_entry(entry) and _identity_key(entry) == key and approval_problem(root, entry) is None:
             artifacts = entry.get("artifacts")
             if isinstance(artifacts, list) and artifacts and all(isinstance(a, str) for a in artifacts):
                 return set(artifacts)
@@ -313,14 +315,79 @@ def vetted_artifacts(root: Path, identity: dict):
 
 
 def is_vetted(root: Path, identity: dict) -> bool:
+    """An approval for this exact identity counts (`approval_problem`)."""
     data = load_vetted(root)
     key = _identity_key(identity)
-    return any(_valid_entry(e) and _identity_key(e) == key for e in data["packages"])
+    return any(_valid_entry(e) and _identity_key(e) == key and approval_problem(root, e) is None
+               for e in data["packages"])
+
+
+def is_listed(root: Path, identity: dict) -> bool:
+    """vetted.json holds a record for this exact identity, whether or not it counts: what
+    `revoke` removes."""
+    key = _identity_key(identity)
+    return any(_valid_entry(e) and _identity_key(e) == key for e in load_vetted(root)["packages"])
+
+
+# An approval names the review it answered. Reports are machine-local (reports/ is not
+# committed) while vetted.json is shared, so a teammate's approval, or one older than the
+# reports kept here, has no report on this machine and still counts. A report that IS here
+# and says otherwise -- another package, a hard denial -- or a declined review is a record
+# nobody approved as written, and it does not count.
+_PROBLEMS = {}
+
+
+def approval_problem(root: Path, entry: dict) -> str | None:
+    """Why this vetted.json record does not count as an approval, or None."""
+    rid = entry.get("review_id")
+    if not (isinstance(rid, str) and _REVIEW_ID.fullmatch(rid)):
+        return None
+    paths = (reports_dir(root) / f"{rid}.json", declined_path(root))
+    try:
+        stamps = tuple((p.stat().st_mtime_ns, p.stat().st_size) if p.exists() else None for p in paths)
+    except OSError:
+        return None  # no evidence either way: the checks that read the report deny
+    key = (str(paths[0]), stamps, tuple(entry.get(k) for k in ("ecosystem", "name", "version")))
+    if key not in _PROBLEMS:
+        if len(_PROBLEMS) > 4096:
+            _PROBLEMS.clear()
+        _PROBLEMS[key] = _approval_problem(root, rid, entry, stamps[0] is not None)
+    return _PROBLEMS[key]
+
+
+def _approval_problem(root: Path, rid: str, entry: dict, has_report: bool) -> str | None:
+    # A file that cannot be read is no evidence either way: the gate's own reads of
+    # declined.json, and the fresh-version re-check of the report, deny on it.
+    try:
+        if is_review_declined(root, rid):
+            return f"its review {rid} was declined"
+    except StoreError:
+        return None
+    if not has_report:
+        return None
+    try:
+        report = load_report(root, rid)
+    except StoreError:
+        return None
+    found = report.get("resolved_identity") or {}
+    if any(found.get(k) != entry.get(k) for k in ("ecosystem", "name", "version")):
+        return (f"its review {rid} is for {found.get('ecosystem')}:{found.get('name')}"
+                f"@{found.get('version')}, not this package")
+    if report.get("verdict") == "hard_deny":
+        return f"its review {rid} was a hard denial"
+    return None
+
+
+def has_local_report(root: Path, entry: dict) -> bool:
+    rid = entry.get("review_id")
+    return (isinstance(rid, str) and bool(_REVIEW_ID.fullmatch(rid))
+            and (reports_dir(root) / f"{rid}.json").exists())
 
 
 def vetted_names(root: Path, ecosystem: str) -> set:
     """Every package name of `ecosystem` that has an approved version (as the store spells it)."""
-    return {e["name"] for e in load_vetted(root)["packages"] if _valid_entry(e) and e["ecosystem"] == ecosystem}
+    return {e["name"] for e in load_vetted(root)["packages"] if _valid_entry(e) and e["ecosystem"] == ecosystem
+            and approval_problem(root, e) is None}
 
 
 def vetted_versions(root: Path, ecosystem: str, name: str, registry: str, normalise=lambda n: n) -> list:
@@ -328,7 +395,7 @@ def vetted_versions(root: Path, ecosystem: str, name: str, registry: str, normal
     wanted = normalise(name)
     return [e["version"] for e in load_vetted(root)["packages"]
             if _valid_entry(e) and e["ecosystem"] == ecosystem and e["registry"] == registry
-            and normalise(e["name"]) == wanted]
+            and normalise(e["name"]) == wanted and approval_problem(root, e) is None]
 
 
 def add_vetted(root: Path, identity: dict, review_id: str, artifacts=None) -> bool:
@@ -341,8 +408,11 @@ def add_vetted(root: Path, identity: dict, review_id: str, artifacts=None) -> bo
         raise StoreError("refusing to vet an incomplete package identity")
     data = load_vetted(root)
     key = _identity_key(identity)
-    if any(_valid_entry(e) and _identity_key(e) == key for e in data["packages"]):
+    same = [e for e in data["packages"] if _valid_entry(e) and _identity_key(e) == key]
+    if any(approval_problem(root, e) is None for e in same):
         return False
+    # A record for this identity that does not count gives way to the person's approval.
+    data["packages"] = [e for e in data["packages"] if not any(e is v for v in same)]
     data["packages"].append(
         {
             "ecosystem": identity["ecosystem"],
@@ -631,6 +701,153 @@ def save_disk_state(root: Path, seeded_at: str, entries: dict) -> None:
             "entries": {key: int(value) for key, value in sorted(entries.items())},
         },
     )
+
+
+# .inflight.json: the Bash commands the PreToolUse hook allowed and the
+# PostToolUse hook has not yet scanned, so a shared-cache entry seen while another
+# command of this project is running is that project's finding.
+# FAILS SOFT: unreadable or missing reads as empty, because PostToolUse's own command
+# still makes a finding without it.
+
+INFLIGHT_TTL_SECONDS = 900  # the Bash tool's 600 s ceiling plus margin
+
+
+def inflight_path(root: Path) -> Path:
+    return guard_dir(root) / ".inflight.json"
+
+
+def _inflight_records(root: Path, now: float) -> dict:
+    """Every live record, by tool-use id; stale and malformed ones are dropped."""
+    try:
+        data = json.loads(inflight_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    commands = data.get("commands") if isinstance(data, dict) else None
+    if data is None or not isinstance(commands, dict) or data.get("schema_version") != SCHEMA_VERSION:
+        return {}
+    live = {}
+    for tool_use_id, record in commands.items():
+        if not isinstance(tool_use_id, str) or not isinstance(record, dict):
+            continue
+        started = record.get("started_at")
+        try:
+            begun = datetime.strptime(started, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc).timestamp()
+        except (TypeError, ValueError):
+            continue
+        if now - begun <= INFLIGHT_TTL_SECONDS:
+            live[tool_use_id] = {"session_id": record.get("session_id"),
+                                 "started_at": started, "command": record.get("command")}
+    return live
+
+
+def live_inflight(root: Path, exclude=None, now=None) -> dict:
+    """The live in-flight records other than `exclude`'s."""
+    records = _inflight_records(root, time.time() if now is None else now)
+    return {k: v for k, v in records.items() if k != exclude}
+
+
+def _write_inflight(root: Path, records: dict) -> None:
+    if not records:
+        try:
+            inflight_path(root).unlink()
+        except FileNotFoundError:
+            pass
+        return
+    _atomic_write_json(inflight_path(root), {"schema_version": SCHEMA_VERSION, "commands": records})
+
+
+def record_inflight(root: Path, tool_use_id, session_id, command, now=None) -> None:
+    """Add one command, pruning the stale. Fails soft."""
+    if not isinstance(tool_use_id, str) or not tool_use_id:
+        return
+    now = time.time() if now is None else now
+    try:
+        records = _inflight_records(root, now)
+        records[tool_use_id] = {
+            "session_id": session_id if isinstance(session_id, str) else None,
+            "started_at": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "command": command if isinstance(command, str) else None,
+        }
+        _write_inflight(root, records)
+    except Exception:  # noqa: BLE001 - see the section comment
+        pass
+
+
+def clear_inflight(root: Path, tool_use_id, now=None) -> None:
+    """Remove one command's record (and any stale one). Fails soft."""
+    try:
+        if not inflight_path(root).exists():
+            return
+        records = _inflight_records(root, time.time() if now is None else now)
+        records.pop(tool_use_id, None)
+        _write_inflight(root, records)
+    except Exception:  # noqa: BLE001 - see the section comment
+        pass
+
+
+# The approvals mirror: one file per project under the user's
+# state directory, listing the exact identities a human approved there. Read ONLY by
+# reconciliation, to recognise a shared-cache entry another project's approval explains.
+# Never by the gate, `is_vetted` or vetted.json: editing it can at most silence a
+# shared-cache finding. FAILS SOFT on every read and write.
+
+def approvals_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or ""
+    base = Path(base) if base and os.path.isabs(base) else Path.home() / ".local" / "state"
+    return base / "package-guard" / "approvals"
+
+
+def approvals_mirror_path(root) -> Path:
+    key = hashlib.sha256(os.path.realpath(str(root)).encode("utf-8")).hexdigest()
+    return approvals_dir() / f"{key}.json"
+
+
+def sync_approvals_mirror(root) -> bool:
+    """Rewrite this project's mirror when vetted.json is newer than it. True when written."""
+    try:
+        vetted = vetted_path(root).stat().st_mtime_ns
+        mirror = approvals_mirror_path(root)
+        try:
+            if mirror.stat().st_mtime_ns >= vetted:
+                return False
+        except OSError:
+            pass
+        identities = [{k: e[k] for k in _IDENTITY_KEYS}
+                      for e in load_vetted(root)["packages"]
+                      if _valid_entry(e) and approval_problem(root, e) is None]
+        _atomic_write_json(mirror, {
+            "schema_version": SCHEMA_VERSION, "project": os.path.realpath(str(root)),
+            "written_at": utcnow(), "identities": identities})
+        return True
+    except Exception:  # noqa: BLE001 - see the comment above
+        return False
+
+
+def mirrored_identities(exclude_root=None) -> set:
+    """The identity keys in every project's mirror but `exclude_root`'s, which
+    `is_vetted` answers for. A file that cannot be read is skipped."""
+    found = set()
+    try:
+        own = approvals_mirror_path(exclude_root).name if exclude_root is not None else None
+        files = sorted(approvals_dir().glob("*.json"))
+    except OSError:
+        return found
+    for path in files:
+        if path.name == own:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        entries = data.get("identities") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict) and all(isinstance(entry.get(k), str) and entry[k]
+                                               for k in _IDENTITY_KEYS):
+                found.add(tuple(entry[k] for k in _IDENTITY_KEYS))
+    return found
 
 
 # .environments.json: Python environments outside the project tree that an

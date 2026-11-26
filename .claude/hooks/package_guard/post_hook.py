@@ -134,7 +134,7 @@ def _drift_report(root, mode) -> str:
         return ""
     try:
         if changed:
-            state.write_text(json.dumps({"reported": changed}, indent=2) + "\n", encoding="utf-8")
+            state.write_text(json.dumps({"reported": changed}, indent=2) + "\n", encoding="utf-8", newline="\n")
         elif state.exists():
             state.unlink()
     except OSError:
@@ -148,10 +148,41 @@ def _drift_report(root, mode) -> str:
               "who re-applies the bench configuration.")
 
 
+def _own_guard_cli(command, root, cwd) -> bool:
+    """The command that just ran is this project's own guard CLI. `hook` is
+    loaded here and not at import, so a failure to load it can only make the answer
+    False, which keeps a shared-cache entry a finding."""
+    if not command:
+        return False
+    try:
+        import hook as pg_hook  # noqa: PLC0415
+        return pg_hook.is_own_guard_cli(command, root, cwd)
+    except (Exception, SystemExit):  # noqa: BLE001
+        return False
+
+
 def evaluate(event: dict, root) -> dict | None:
-    """Return a block decision, or None to say nothing."""
+    """Return a block decision, or None to say nothing.
+
+    A shared-cache entry becomes a finding only where a command of this project could have
+    written it; what else is seen is reported as one line for the person
+    and never reaches Claude. The command's in-flight record is removed after
+    the scan."""
     if event.get("tool_name") != "Bash":
         return None
+    seen = {}
+    try:
+        decision = _evaluate(event, root, seen)
+    finally:
+        store.clear_inflight(root, event.get("tool_use_id"))
+    notice = disk_guard.render_notices(seen["result"].notices) if "result" in seen else ""
+    if notice:
+        decision = decision if decision is not None else {}
+        decision["systemMessage"] = notice
+    return decision
+
+
+def _evaluate(event: dict, root, seen: dict) -> dict | None:
     command = ((event.get("tool_input") or {}).get("command")) or None
     current = pg_mode.effective(root).mode
     # A project's `off` can arrive with the command that just ran (a pull), so
@@ -164,6 +195,7 @@ def evaluate(event: dict, root) -> dict | None:
         caught = []
     if caught:
         pg_mode.append_log(root, {"event": "caught-up", "count": len(caught)})
+    own_cli = _own_guard_cli(command, root, event.get("cwd"))
     result = disk_guard.reconcile(
         root,
         project_root=root,
@@ -171,7 +203,11 @@ def evaluate(event: dict, root) -> dict | None:
         session_id=event.get("session_id"),
         command=command,
         session_started=transcript.session_started(event.get("transcript_path")),
+        may_raise_shared=(not own_cli) or (lambda: bool(
+            store.live_inflight(root, exclude=event.get("tool_use_id"))
+            or transcript.background_started(event.get("transcript_path")))),
     )
+    seen["result"] = result
     try:
         bench_text = _bench_follow_up(root, event, result)
     except Exception as exc:  # noqa: BLE001 - fails open, see the module docstring

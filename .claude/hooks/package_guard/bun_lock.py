@@ -12,7 +12,10 @@ It fails closed: any byte it cannot account for raises `BunLockError`, and no
 partial model is ever returned. It never resolves ranges and never runs Bun.
 
 Observed in real lockfiles (see tests/package_guard/fixtures/bun):
-`lockfileVersion` 1, `configVersion` 1. Anything else is refused.
+`lockfileVersion` 1 and 2, `configVersion` 1. Anything else is refused. Version 2
+(Bun 1.4) writes the same content as version 1; it only made Bun's own reader
+stricter (an integrity hash on a tarball outside the registry, no path traversal
+in a git entry), and this reader already refuses both sources.
 
 Standard library only.
 """
@@ -26,7 +29,7 @@ from typing import Any, NamedTuple
 import protocols
 from lock_errors import LockReadError
 
-SUPPORTED_LOCKFILE_VERSIONS = (1,)
+SUPPORTED_LOCKFILE_VERSIONS = (1, 2)
 SUPPORTED_CONFIG_VERSIONS = (0, 1)  # absent counts as 0 (pre-1.3.2 Bun)
 
 _EXACT = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?(?:\+[0-9A-Za-z.\-]+)?$")

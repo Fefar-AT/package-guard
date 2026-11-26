@@ -305,13 +305,13 @@ def pm_lock_problems(kind, directory, git_allowed=None) -> list:
 
 _CLASSIC_SOURCE_WHY = {
     yarn_classic_lock.CODELOAD: (
-        "a GitHub tarball pinned to commit {commit} that nothing in the lock verifies; Package "
-        "Guard refuses it in this release, and a human-approved baseline of the app's lock "
-        "(design D4) is the route that will accept it later"),
+        "a GitHub tarball pinned to commit {commit} that nothing in the lock verifies; only an "
+        "approved baseline of the app accepts one, and baselines are off while Frappe support is "
+        "off, so Package Guard refuses it"),
     yarn_classic_lock.GIT: (
-        "a git checkout of commit {commit} that nothing in the lock verifies; Package Guard "
-        "refuses it in this release, and a human-approved baseline of the app's lock "
-        "(design D4) is the route that will accept it later"),
+        "a git checkout of commit {commit} that nothing in the lock verifies; only an approved "
+        "baseline of the app accepts one, and baselines are off while Frappe support is off, so "
+        "Package Guard refuses it"),
     yarn_classic_lock.OTHER: (
         "not the registry tarball registry.yarnpkg.com or registry.npmjs.org serves for that "
         "name and version, or has no `resolved` URL"),

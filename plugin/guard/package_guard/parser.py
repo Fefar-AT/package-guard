@@ -9,6 +9,7 @@ Standard library only.
 """
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import os
 import re
@@ -94,6 +95,32 @@ class PackageRequest:
     exact_version: str | None    # set only when the request pins an exact version
     registry: str
     original_command: str
+    # `bun create` only: the template name as typed. Bun looks for a local
+    # template of that name before it asks the registry; the hook checks that.
+    template: str = ""
+    # A Python spec only: its extras as written, brackets included (`[standard]`).
+    # Used for the `retry:` line alone; what the extras pull in is not reviewed by
+    # name, and nothing here changes that.
+    extras: str = ""
+    # `npm install` only: the command wrote `--ignore-scripts` itself (not the
+    # `npm_config_ignore_scripts` variable). Used for the `retry:` line alone, so the
+    # retry keeps scripts off as the command did; the gate reads `ManifestScope.scripts`.
+    ignore_scripts: bool = False
+    # The flags of its own segment that choose where the package goes: the dev, optional or
+    # peer table, a dependency group, no manifest at all, or the environment (pip's `--user`,
+    # `uv pip install --python <env>`). Used for the `retry:` line alone: a retry without
+    # them puts the package somewhere else.
+    save_flags: tuple = ()
+    # A manifest dependency only (`manifest.as_request` names it `npm` or `pip`, and nothing
+    # else changes that): the manager that installs it, and the command to retry as typed when
+    # re-running it reproduces what was asked. Used for the `retry:` line alone.
+    retry_manager: str = ""
+    rerun: str = ""
+    # A named pip-family install only: the words that run it, up to its verb, as typed
+    # (`env/bin/pip install`, `env/bin/python -m pip install`, `bench pip install`,
+    # `uv pip install`). Used for the `retry:` line alone: plain `pip` may not be on the PATH,
+    # or may be another environment's.
+    launcher: str = ""
 
 
 @dataclass(frozen=True)
@@ -112,6 +139,9 @@ class ManifestScope:
     # `npm_config_ignore_scripts=true`): nothing the lock or the root
     # package.json declares as a script will run.
     scripts: bool = True
+    # npm only: `--ignore-scripts` was written on the command (the variable form
+    # sets only `scripts`). The reviews this scope opens carry it in their `retry:`.
+    ignore_scripts: bool = False
     # yarn only. The verb word as typed after normalising ("", install, add, up,
     # upgrade) and the flags the command carried (`--frozen-lockfile`,
     # `--ignore-scripts`, `--mode=skip-build`, ...). Yarn Berry and Yarn Classic share a
@@ -124,6 +154,15 @@ class ManifestScope:
     # when it is built at run time) and ("YARN_IGNORE_SCRIPTS", "true"). The hook resolves the
     # `yarn` that will run from these, and counts the variable as a scripts-off proof.
     env: tuple = ()
+    # uv-project only, from `uv sync` / `uv run`: the same command with `--locked` after the
+    # verb, for the refusal to name when the command is not locked; "" when a word of it is not
+    # plain enough to write back exactly. Text for a message only: never compared.
+    locked_retry: str = dataclasses.field(default="", compare=False)
+    # pnpm, Bun, Yarn and the Python manifests, from a segment that names no package: the
+    # segment as typed, its own assignments included, for the `retry:` of the reviews its
+    # manifest opens; "" when a word is not plain enough to write back exactly. Text for a
+    # message only: never compared.
+    rerun: str = dataclasses.field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -159,6 +198,27 @@ class RunScope:
     word: str = ""
     flags: tuple = ()
     env: tuple = ()
+    # A script shorthand (`pnpm build`, `yarn test`): the package.json script the word
+    # names. It is a `run` of that script only while the script exists, which the hook checks
+    # (`hook._script_shorthand_denial`); "" for every other run.
+    script: str = ""
+
+
+@dataclass(frozen=True)
+class ScriptCall:
+    """`<manager> run <script> <more words>`, and the forms that run a script the same way (npm
+    and pnpm `test`, `start`, `stop`, `restart`, the script shorthand): the manager appends the
+    more words to the script's body and runs the result. The hook reads that body
+    (`hook._script_calls_denial`). Made only when there are more words."""
+    kind: str               # npm | pnpm | yarn | bun
+    verb: str               # the word it was run with: run, test, start, ...
+    scripts: tuple          # the scripts it may run: one, or restart, stop and start for restart
+    args: tuple             # the more words as shell text: a plain word quoted, a word the
+    #                         shell builds at run time as written
+    raw: tuple              # the more words as the shell gives them, unquoted
+    unclear: str = ""       # why the script or its project cannot be told (a flag that moves
+    #                         it), or ""
+    lookup: str = ""        # Yarn: "top-level" (`-T`) or "binaries" (`-B`), where it looks
 
 
 # The package managers whose manifest is package.json. pnpm, Bun and Yarn each
@@ -229,6 +289,11 @@ class BenchScope:
     python: bool = False
     dev: bool = False
     executable: str = ""    # the word the command named (`bench`, `/opt/x/bin/bench`)
+    # The segment as typed, for the `retry:` of the reviews the verb opens (an app's declared
+    # dependencies): the bench command again, not a `pip install` of one package; "" when a
+    # word cannot be written back. Text for a message only: never compared.
+    rerun: str = dataclasses.field(default="", compare=False)
+    name: str = ""          # new-app: the name of the app it creates, as typed
 
 
 @dataclass(frozen=True)
@@ -277,6 +342,16 @@ class ParseResult:
     # packages to build from source, which a bench's `no-build = true` otherwise refuses
     # (uv exempts a package named there from it). The hook refuses them inside a bench.
     source_build_flags: tuple = ()
+    # Every `bench` call this command makes, as the words after `bench` (a frappe command
+    # run as `python -m frappe.utils.bench_helper frappe ...` included, without the
+    # `frappe`), wherever the parser met it: a plain segment, a wrapper's payload, text it
+    # could not parse. Set whatever the kind, a refusal included: the hook's environment
+    # gate (`hook._bench_environment_decision`) reads it before the mode and before any
+    # package decision.
+    bench_calls: tuple = ()
+    # Scripts run with more words after their name (`ScriptCall`): the hook reads each body with
+    # those words appended. Not inert: a wrapper hiding one is refused.
+    script_calls: tuple = ()
 
     @property
     def manifest_scope(self) -> bool:
@@ -288,7 +363,8 @@ def _inert(result) -> bool:
     check of its own. A wrapper (`sh -c`, `env -S`, `$(...)`) that hides anything
     else from the hook is refused: the hook reads the event's command, not what
     the wrapper later runs."""
-    return result.kind == "ignore" and not result.runs and not result.resolve_only
+    return (result.kind == "ignore" and not result.runs and not result.resolve_only
+            and not result.script_calls)
 
 
 def _ignore() -> ParseResult:
@@ -331,7 +407,23 @@ def _manifest_only(*manifests) -> ParseResult:
     return ParseResult(kind="package", requests=(), manifests=tuple(manifests))
 
 
-def parse_command(command: str) -> ParseResult:
+def parse_command(command: str, unknown_bench_verbs: bool = False) -> ParseResult:
+    """`unknown_bench_verbs`: a `bench` verb `bench_table` does not know (an app's own
+    command, one of a release it has not seen) runs instead of being refused. The hook
+    passes it on a bench declared dev (environment.py), and only there."""
+    outer = _BENCH_CALLS.get()
+    calls = outer if outer is not None else []
+    token = _BENCH_CALLS.set(calls)
+    unknown = _UNKNOWN_BENCH_VERBS.set(unknown_bench_verbs or _UNKNOWN_BENCH_VERBS.get())
+    try:
+        result = _parse_command(command)
+    finally:
+        _UNKNOWN_BENCH_VERBS.reset(unknown)
+        _BENCH_CALLS.reset(token)
+    return dataclasses.replace(result, bench_calls=tuple(dict.fromkeys(calls))) if calls else result
+
+
+def _parse_command(command: str) -> ParseResult:
     try:
         try:
             return _parse(command)
@@ -340,6 +432,20 @@ def parse_command(command: str) -> ParseResult:
             return _unlexable(command)
     except _Unsupported as exc:
         return ParseResult(kind="unsupported", reason=str(exc), code=exc.code)
+
+
+# The `bench` calls met while one `parse_command` runs (`ParseResult.bench_calls`). A
+# context variable, not a parameter: a call can sit in any segment, wrapper payload or
+# fallback, and the parser raises out of most of them.
+_BENCH_CALLS = contextvars.ContextVar("bench_calls", default=None)
+_UNKNOWN_BENCH_VERBS = contextvars.ContextVar("unknown_bench_verbs", default=False)
+_BENCH_HELPER = "frappe.utils.bench_helper"
+
+
+def _note_bench(texts) -> None:
+    calls = _BENCH_CALLS.get()
+    if calls is not None:
+        calls.append(tuple(texts))
 
 
 class _TooDeep(Exception):
@@ -353,7 +459,8 @@ _MAX_NESTING = 16
 
 def _unlexable(command):
     """What the lexer could not analyse: refused when it reads as an acquisition."""
-    if verbs.ACQUISITION_HINT.search(command):
+    _note_text_bench(command)
+    if verbs.hints_acquisition(command):
         raise _Unsupported(
             "could not safely tokenize a command containing a package operation",
             code="untokenisable",
@@ -362,10 +469,12 @@ def _unlexable(command):
 
 
 _CD_MESSAGE = (
-    "package operation appears alongside a directory change; "
-    "run the package command as a simple standalone command -- change "
-    "directory in its own command first, then run the install bare "
-    "(no `cd ... &&`, no pipe, no `;`)"
+    "package operation appears alongside a directory change Package Guard "
+    "cannot follow. It follows one form: `cd <folder> && <package command>`, "
+    "with the `cd` first on the line, one existing folder inside the project "
+    "written out in full (no variable, `~` or `-`), `&&` after it, and no "
+    "other directory change. Write the line that way, or change directory in "
+    "its own command first"
 )
 
 
@@ -441,7 +550,7 @@ def _parse(command: str, depth: int = 0) -> ParseResult:
             if result is _CD_MARKER:
                 changed_directory = True
             elif result is not None and (result.kind != "ignore" or result.resolve_only
-                                         or result.runs):
+                                         or result.runs or result.script_calls):
                 if written:
                     refusals.append(("written", written))
                 if unreadable:
@@ -520,7 +629,8 @@ def _only_reads(segment, plain) -> bool:
     that writes a file. `rm`, `mv`, `git` and every other head is not."""
     if not plain or segment.substitutions:
         return False
-    if _executable(plain[0].text, fold=False) not in verbs.READ_ONLY_HEADS:
+    head = _executable(plain[0].text, fold=False)
+    if head not in verbs.READ_ONLY_HEADS or read_only_exception(head, [w.text for w in plain[1:]]):
         return False
     for operator, target in segment.redirects:
         if operator not in shell.WRITE_REDIRECTS:
@@ -529,6 +639,52 @@ def _only_reads(segment, plain) -> bool:
             continue
         return False
     return True
+
+
+def pure_reader(segment) -> bool:
+    """`_only_reads`, held stricter, for a segment that follows Package Guard's own CLI on one
+    line (hook._cli_chain): the command word is a bare name from the table's short list of
+    chain readers (`verbs.CHAIN_READERS`, a subset of the read-only heads that no option
+    turns into a writer or a runner), with no path, quotes or leading `NAME=value`, and no
+    word can change when the shell runs it: no expansion, glob or substitution, no heredoc,
+    not in the background."""
+    words = segment.words
+    if not words or segment.had_heredoc or segment.background or segment.substitutions:
+        return False
+    head = words[0]
+    if head.quoted or head.assign or "/" in head.text or "\\" in head.text:
+        return False
+    if any(word.dynamic or word.glued_op for word in words):
+        return False
+    if any(target.dynamic for _operator, target in segment.redirects):
+        return False
+    if head.text not in verbs.CHAIN_READERS:
+        return False
+    return _only_reads(segment, words)
+
+
+def read_only_exception(head, args) -> bool:
+    """A read-only head (`verbs.READ_ONLY_HEADS`) given an option or operand with which it
+    writes a file, sets a variable or runs a program (`verbs.READ_ONLY_EXCEPTIONS`): `sort
+    -o f`, `rg --pre=sh`, `uniq in out`, `printf -v x`, `hostname name`. `-` is an operand."""
+    rule = verbs.READ_ONLY_EXCEPTIONS.get(head)
+    if rule is None:
+        return False
+    if isinstance(rule, str):
+        operands = [a for a in args if a == "-" or not a.startswith("-")]
+        return len(operands) >= (2 if rule == "second-operand" else 1)
+    return any(_names_option(arg, rule) for arg in args)
+
+
+def _names_option(word, options) -> bool:
+    """`word` sets one of `options`: a short one anywhere in a cluster (`-nro`), a long one in
+    full, with `=value`, or abbreviated (`--out=f`, as GNU getopt_long accepts)."""
+    if word.startswith("--"):
+        name = word[2:].split("=", 1)[0]
+        return bool(name) and any(o.startswith("--") and o[2:].startswith(name) for o in options)
+    if word.startswith("-") and len(word) > 1:
+        return any(len(o) == 2 and o[1] in word[1:] for o in options if not o.startswith("--"))
+    return False
 
 
 # Segments that open a compound command and run nothing themselves.
@@ -980,6 +1136,7 @@ def _parse_segment(words, assignments, inherited, command, stdin=None):
     segment reads on standard input, where the command shows it."""
     head_word = words[0]
     head = _executable(head_word.text)
+    typed = list(assignments) + list(words)   # `python -m pip` is read as pip below
 
     # A real `Cd` is not the shell builtin: only the exact-case name changes
     # the directory the guard evaluates (reducing site, no folding).
@@ -1023,13 +1180,17 @@ def _parse_segment(words, assignments, inherited, command, stdin=None):
                 installer = verbs.lookup("uv")
                 words = [head_word] + rest
             else:
+                if name == _BENCH_HELPER:
+                    texts = [w.text for w in rest]
+                    _note_bench(texts[1:] if texts[:1] == ["frappe"] else texts)
                 _refuse_module(name, rest)
 
     if installer is None:
         if head == "bench":
+            _note_bench(w.text for w in words[1:])
             bench = _check_bench(words, inherited + assignments, command)
             if bench is not None:
-                return bench
+                return _with_retry_text(bench, typed)   # `bench pip install`, `bench setup requirements`
         if head == "virtualenv":
             _check_virtualenv(words[1:])
         if head == "easy_install":
@@ -1078,7 +1239,95 @@ def _parse_segment(words, assignments, inherited, command, stdin=None):
         result = _manager_run(head, result)
         if _PM_NAMES.get(head) == "yarn":
             result = _yarn_invocation(result, head_word, inherited + assignments)
+        result = _with_retry_text(result, typed)
     return result
+
+
+def _with_retry_text(result, words):
+    """What the `retry:` lines of this segment's reviews need from the words as typed: the
+    launcher of a named pip-family install, the bench command, the manifest install to re-run."""
+    if result.kind != "package":
+        return result
+    return _with_rerun(_with_bench_rerun(_with_launcher(result, words), words), words)
+
+
+# The verbs of a pip-family install, as `_parse_pip_install` names its operation.
+_PIP_OPERATIONS = ("install", "download", "wheel")
+
+
+def _with_launcher(result, words):
+    """A named pip-family install keeps the words that ran it, up to its verb, for the retry:
+    `env/bin/pip install`, `env/bin/python -m pip install`, `python3 -m pip install`,
+    `bench pip install`, `uv pip install`. A plain `pip install` may find no pip on the PATH, or
+    another environment's. A launcher that cannot be written back leaves the plain form."""
+    named = [r for r in result.requests if r.ecosystem == "pypi" and r.operation in _PIP_OPERATIONS]
+    if not named:
+        return result
+    verb = next((i for i, word in enumerate(words)
+                 if not word.assign and word.text == named[0].operation), None)
+    launcher = _rerun_text(words[:verb + 1]) if verb is not None else ""
+    if not launcher:
+        return result
+    return dataclasses.replace(result, requests=tuple(
+        dataclasses.replace(r, launcher=launcher) if r in named else r for r in result.requests))
+
+
+def _with_bench_rerun(result, words):
+    """A bench verb that installs an app's declared dependencies (`bench setup requirements`,
+    `--python`, `--node`, `bench update --requirements`) is the retry of the reviews it opens."""
+    if not result.bench:
+        return result
+    rerun = _rerun_text(words)
+    return dataclasses.replace(result, bench=tuple(
+        dataclasses.replace(b, rerun=rerun) for b in result.bench)) if rerun else result
+
+
+# The Python manifests: their dependencies have no per-package retry that records them where
+# the segment would (`pip install` writes nothing to pyproject.toml or uv.lock, and `uv add`
+# would make a locked dependency a direct one), so a segment that names pinned packages is
+# re-run too. pnpm, Bun and Yarn have an add of the one package for that.
+_PY_RERUN_KINDS = ("requirements", "uv-project", "build-requires")
+
+
+# Characters the shell may still expand in a word the lexer does not call dynamic (a tilde, a
+# brace list, a glob that matched nothing): single-quoted, the retry would not expand them.
+_REREAD_UNSAFE = frozenset("$`~{}[]*?")
+
+
+def _rerun_text(words) -> str:
+    """The segment as the shell would read it back, or "": a plain word as it is, a quoted one
+    single-quoted. A word with an expansion, or one the shell may expand (`~/x`, `{a,b}`, `*`,
+    quoted or not: a word only partly quoted cannot be told apart), or an assignment that is not
+    plain, cannot be written back from what the shell made of it."""
+    texts = []
+    for word in words:
+        if _PLAIN_WORD.fullmatch(word.text):
+            texts.append(word.text)
+        elif word.dynamic or word.assign or not word.text or _REREAD_UNSAFE & set(word.text):
+            return ""
+        else:
+            texts.append(shlex.quote(word.text))
+    return " ".join(texts)
+
+
+def _with_rerun(result, words):
+    """An install of a manifest alone (`pnpm install --frozen-lockfile`, `YARN_IGNORE_SCRIPTS=true
+    yarn install`, `uv sync --locked`, `python -m pip install -r requirements.txt`): its scope
+    carries the segment as typed, so the reviews it opens retry that install, with the tool and
+    form it was run with, not an add or a `pip install` of one package. A pnpm, Bun or Yarn
+    segment that names a package keeps the add (a re-run of an unpinned add would be refused
+    even once approved); a Python one is re-run when every package it names is pinned exactly.
+    A wrapper the segment was peeled from (`sudo`, `time`) is not part of it."""
+    pinned = all(r.exact_version for r in result.requests)
+    kinds = (PM_KINDS + _PY_RERUN_KINDS if not result.requests
+             else _PY_RERUN_KINDS if pinned else ())
+    if not any(m.kind in kinds for m in result.manifests):
+        return result
+    rerun = _rerun_text(words)
+    if not rerun:
+        return result
+    return dataclasses.replace(result, manifests=tuple(
+        dataclasses.replace(m, rerun=rerun) if m.kind in kinds else m for m in result.manifests))
 
 
 def _yarn_invocation(result, head_word, assignments):
@@ -1506,11 +1755,22 @@ def _hint_fallback(head, text, why):
 _BENCH_WORD = re.compile(r"(?:^|\s)(?:\S*/)?bench(?=\s)")
 
 
+def _note_text_bench(text) -> None:
+    """Note the `bench` calls in text the parser could not read as words: each `bench` word
+    followed by a verb the table knows (`flock /tmp/l bench migrate`). An unknown verb is not
+    one, so a word that merely reads `bench` (`rg bench notes.txt`) is not noted."""
+    for match in _BENCH_WORD.finditer(text):
+        words = text[match.end():].split()
+        if bench_table.classify(words).code != "unknown-verb":
+            _note_bench(words)
+
+
 def _wrapped_bench(text) -> bool:
     """Whether the words of a command Package Guard cannot parse run a `bench` verb the gate would
     not simply let through (`flock /tmp/l bench retry-upgrade`, `script -q /dev/null bench setup
     requirements`): a refused or gated verb, or `bench pip`. A verb the table does not know is not
     a hit, so a word that merely reads `bench` (`rg bench src`) is not one. Frappe switch only."""
+    _note_text_bench(text)
     if not FRAPPE_ENABLED:
         return False
     for match in _BENCH_WORD.finditer(text):
@@ -1568,7 +1828,7 @@ def _parse_peeled(head, words, assignments, inherited, command, stdin=None):
         if head in ("sudo", "doas") and stdin and any(
                 w.text in ("--shell", "--login") or (w.text.startswith("-") and not w.text.startswith("--")
                                                      and set(w.text[1:]) & set("si"))
-                for w in options) and verbs.ACQUISITION_HINT.search(stdin):
+                for w in options) and verbs.hints_acquisition(stdin):
             raise _Unsupported(_STDIN_MESSAGE.format(head=head), code="wrapper")
         return None
     result = _parse_segment(rest, own + more + more_assignments, reach, command, stdin)
@@ -1582,7 +1842,23 @@ def _parse_peeled(head, words, assignments, inherited, command, stdin=None):
     return result
 
 
+# A shell option word whose letters the reader here may not take as the shell does: one
+# built with a quote or an expansion (`-$'\\c'c`), or a cluster with `c` not last (`-csh`).
+_ODD_SHELL_OPTION = re.compile(r"-(?!-)(?:.*[$'\"\\`].*|[A-Za-z]*c[A-Za-z]+)", re.DOTALL)
+
+
 def _parse_wrapper_payload(head, words, command, stdin=None):
+    """`_read_wrapper_payload`, and for a shell with an option word it may misread, a refusal
+    when any of its words names an installer: the command string was not found."""
+    result = _read_wrapper_payload(head, words, command, stdin)
+    if (result is None and head in _SHELLS
+            and any(_ODD_SHELL_OPTION.fullmatch(word.text) for word in words[1:])
+            and any(verbs.hints_acquisition(word.text) for word in words[1:])):
+        raise _wrapper_refusal(head, "with options Package Guard does not read cannot be vetted")
+    return result
+
+
+def _read_wrapper_payload(head, words, command, stdin=None):
     """`sh -c "<payload>"`, `eval "<payload>"`, `xargs <installer>`, and a
     shell reading its commands from a pipe or a heredoc."""
     payload_words, effects, unread = _unwrap(head, words)
@@ -1590,13 +1866,15 @@ def _parse_wrapper_payload(head, words, command, stdin=None):
         return _unread_option(head, payload_words)
     if any(action == "print" for action, _option, _value in effects):
         return None
-    if head in _SHELLS and _reads_stdin(words, payload_words):
-        if stdin and verbs.ACQUISITION_HINT.search(stdin):
+    if (head in _SHELLS and _reads_stdin(words, payload_words)) or (
+            head in _SHELLS | {"source", "."} and payload_words
+            and payload_words[0].text in _STDIN_FILES):
+        if stdin and verbs.hints_acquisition(stdin):
             raise _Unsupported(_STDIN_MESSAGE.format(head=head), code="wrapper")
         return None
     if (head == "xargs" and payload_words and stdin
             and _executable(payload_words[0].text) in _SHELLS | {"eval"}
-            and verbs.ACQUISITION_HINT.search(stdin)):
+            and verbs.hints_acquisition(stdin)):
         # `... | xargs -I{} sh -c '{}'` runs its input as commands.
         raise _Unsupported(_STDIN_MESSAGE.format(head=head), code="wrapper")
     if not payload_words:
@@ -1655,18 +1933,23 @@ def _readings(words, known, strings):
     """The segment's words as the hint reads them, three ways: with the
     variables an earlier assignment set filled in, with each substitution's
     delimiters opened up (`$(command -v npm)` reads ` command -v npm `), and
-    with every expansion removed (`n${X}pm` reads `npm`). A quoted string with
-    spaces is one argument, data rather than a command word, and is left out
-    unless the command runs such strings (`watch 'npm ci'`)."""
-    filled, opened, removed = [], [], []
+    with every expansion removed (`n${X}pm` reads `npm`), and with an ANSI-C string
+    decoded as bash decodes it (`n$'\\0'px` reads `npx`: bash ends the string at the
+    NUL). A quoted string with spaces is one argument, data rather than a command word,
+    and is left out unless the command runs such strings (`watch 'npm ci'`)."""
+    filled, opened, removed, decoded = [], [], [], []
     for word in words:
         text = word.text
-        if not strings and any(ch.isspace() for ch in _SUBSTITUTION_SPAN.sub("", text)):
+        if (not strings and word.quoted
+                and any(ch.isspace() for ch in _SUBSTITUTION_SPAN.sub("", text))):
+            # (A word with no quotes holds whitespace only from `$'...'` or `$"..."`, whose
+            # value is not data: `n$'\0\r'px` runs `npx` in bash.)
             continue
         filled.append(_filled(text, known))
         opened.append(_DELIMITERS.sub(" ", text))
         removed.append(_EXPANSION.sub("", _SUBSTITUTION_SPAN.sub("", text)))
-    return [" " + " ".join(reading) for reading in (filled, opened, removed)]
+        decoded.append(verbs.unquoted(removed[-1]) if "$'" in text else removed[-1])
+    return [" " + " ".join(reading) for reading in (filled, opened, removed, decoded)]
 
 
 def _check_unknown_head(head_word, head, words, assignments, command="", stdin=None):
@@ -1678,12 +1961,14 @@ def _check_unknown_head(head_word, head, words, assignments, command="", stdin=N
     A run-time name an earlier assignment spells out is also parsed as that
     command (`X=sh; $X -c '...'`). `su` with no command runs a shell on its
     standard input."""
-    dynamic = bool(re.search(r"[$`*?]", head))
+    # (An ANSI-C string in the word: its backslash reads as a path separator to
+    # `_executable`, so the word itself is asked, `sh$'\\0'`.)
+    dynamic = bool(re.search(r"[$`*?]", head)) or "$'" in head_word.text
     # Exact case only: `Echo`/`./Echo` is not the builtin and may run its words.
     if not dynamic and _executable(head_word.text, fold=False) in verbs.INERT_HEADS:
         return
     command_options = verbs.STDIN_SHELLS.get(head)
-    if command_options is not None and stdin and verbs.ACQUISITION_HINT.search(stdin) and not any(
+    if command_options is not None and stdin and verbs.hints_acquisition(stdin) and not any(
             w.text in command_options or w.text.startswith(tuple(o + "=" for o in command_options))
             for w in words[1:]):
         raise _Unsupported(_STDIN_MESSAGE.format(head=head), code="wrapper")
@@ -1709,17 +1994,29 @@ def _check_unknown_head(head_word, head, words, assignments, command="", stdin=N
         if verb is not None and not verb.dynamic and verb.text in verbs.ACQUIRING_VERBS:
             raise _Unsupported(_DYNAMIC_HEAD_MESSAGE.format(name=head_word.text), code="wrapper")
         spelled = _filled(head_word.text, _known_values(assignments)).split()
-        if spelled and not shell.is_dynamic(" ".join(spelled)):
-            resolved = [shell.Word(text=t) for t in spelled] + list(words[1:])
+        if "$'" in head_word.text:
+            # An ANSI-C string in the name is decoded as bash decodes it: `sh$'\0' -c '...'`
+            # runs `sh`.
+            spelled = verbs.unquoted(" ".join(spelled)).split()
+        # The name as an earlier assignment spells it, and the name with every expansion
+        # gone: an unset variable or `$!` expands to nothing, so `ev$!al '...'` runs `eval`.
+        emptied = verbs.unquoted(_EXPANSION.sub("", _SUBSTITUTION_SPAN.sub("", head_word.text))).split()
+        marker = None
+        for candidate in (spelled, emptied):
+            if not candidate or shell.is_dynamic(" ".join(candidate)):
+                continue
+            resolved = [shell.Word(text=t) for t in candidate] + list(words[1:])
             try:
                 result = _parse_segment(resolved, [], assignments, command, stdin)
             except _Unsupported as exc:
                 raise _Unsupported(_DYNAMIC_HEAD_MESSAGE.format(name=head_word.text),
                                    code="wrapper") from exc
             if result is _CD_MARKER:
-                return result
-            if result is not None and not _inert(result):
+                marker = marker or result
+            elif result is not None and not _inert(result):
                 raise _Unsupported(_DYNAMIC_HEAD_MESSAGE.format(name=head_word.text), code="wrapper")
+        if marker is not None:
+            return marker
     return None
 
 
@@ -1740,6 +2037,8 @@ _STDIN_MESSAGE = (
 )
 
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+# A script path that is the shell's own standard input (`source /dev/stdin <<<'...'`).
+_STDIN_FILES = {"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
 
 
 def _reads_stdin(words, payload_words) -> bool:
@@ -1818,6 +2117,9 @@ def _check_bench_table(words, assignments, command):
             raise _Unsupported(verdict.reason, code="foreign-manager")
         if verdict.code == "unsupported-flag":
             raise _Unsupported(verdict.reason, code="unsupported-flag")
+        if verdict.code == "unknown-verb" and _UNKNOWN_BENCH_VERBS.get():
+            _check_bench_env(assignments)
+            return None
         if verdict.code == "unknown-verb":
             raise _Unsupported(verdict.reason, code="unknown-verb")
         raise _Unsupported(verdict.reason, code="unsupported-form")
@@ -1825,7 +2127,7 @@ def _check_bench_table(words, assignments, command):
     if verdict.action == "scope":
         return ParseResult(kind="package", bench=(BenchScope(
             verdict.verb, verdict.apps, verdict.node, verdict.python, verdict.dev,
-            words[0].text),))
+            words[0].text, name=verdict.name),))
     if verdict.verb == "pip":
         rest = bench_table._after_group_flags(texts)
         return _parse_bench_pip(words[len(texts) - len(rest) + 2:], assignments, command)
@@ -1970,6 +2272,23 @@ def _consume_globals(installer, words):
             return _INERT, words
         if action == "skip+arg":
             index += 2 if "=" not in text else 1
+            continue
+        if action == "skip+opt":
+            # `pnpm --color always add x`: the flag takes some words after it as its value, so the
+            # command word is the one after that. Any other word there is refused rather than
+            # guessed at: a release reads it as the value or as the command, and the two differ.
+            values = (installer.get("optional_values") or {}).get(base) or {}
+            following = words[index + 1] if "=" not in text and index + 1 < len(words) else None
+            if following is not None and not following.text.startswith("-"):
+                if following.dynamic or following.text not in values.get("takes", ()):
+                    raise _Unsupported(
+                        f"{base!r} followed by {following.text!r}: only "
+                        + ", ".join(f"`{value}`" for value in values.get("takes", ()))
+                        + f" may follow it as its value; write {base}=<value> or put the command "
+                        "right after it", code="unsupported-flag")
+                index += 2
+                continue
+            index += 1
             continue
         if action == "skip":
             index += 1
@@ -2138,6 +2457,10 @@ def _dispatch(installer, head, words, command):
     canonical = verbs.normalize(installer, verb)
     kind = verbs.classify(installer, canonical)
     if kind == "inert":
+        if head == "npm" and canonical in _SCRIPT_VERBS:
+            call = _script_call("npm", canonical, words[2:])
+            if call is not None:
+                return ParseResult(kind="ignore", script_calls=(call,))
         # `help [verb]` only prints, like `--help`; every other inert verb reads the project.
         return _manager_run(head, None, "print" if canonical == "help" else "manager",
                             word=canonical if _PM_NAMES.get(head) == "yarn" else "")
@@ -2155,6 +2478,8 @@ def _dispatch(installer, head, words, command):
             if _pre_verb_no_install(all_words, words):
                 texts.insert(1, "--no-install")
             return _run_handler(file_handler, texts, command, head)
+        if len(words) > 1 and len(words) == len(all_words) and _is_script_shorthand(installer, words[1]):
+            return _script_shorthand(installer, head, all_words, words, command)
         hint = installer.get("unknown_hint")
         raise _Unsupported(
             f"unrecognized {head} subcommand {verb!r}; "
@@ -2196,7 +2521,10 @@ def _dispatch(installer, head, words, command):
         texts.append(canonical)  # a bare command (`yarn`) is the empty verb
     if handler_name in _RUN_HANDLERS and _pre_verb_no_install(all_words, words):
         texts.insert(2, "--no-install")  # `bun --no-install run x`
-    result = _run_handler(handler, texts, command, head)
+    result = _run_handler(handler, texts, command, head,
+                          refusal=installer["acquire"][canonical].get("refusal"))
+    if handler_name in _SCRIPT_HANDLERS and result.runs:
+        result = _with_script_call(result, _PM_NAMES.get(head), canonical, words[2:])
     if _PM_NAMES.get(head) == "yarn":
         # Yarn Berry and Yarn Classic differ in which words are builtins: carry the word, so
         # the hook can refuse one that is not a builtin of the project's Yarn (it would run a
@@ -2206,6 +2534,121 @@ def _dispatch(installer, head, words, command):
 
 
 _RUN_HANDLERS = frozenset({"pnpm_run", "pnpm_exec", "yarn_run", "bun_run"})
+# The runners that run a package.json script (not `exec`, not a file).
+_SCRIPT_HANDLERS = frozenset({"pnpm_run", "yarn_run", "bun_run"})
+# npm's verbs that run a script: `run` (and its aliases, after normalising) names it, the others
+# are the script.
+_SCRIPT_VERBS = frozenset({"run", "test", "start", "stop", "restart"})
+# npm flags before the script name that run another project's script, or none of this one's.
+_NPM_RUN_MOVES = {"-w", "--workspace", "--workspaces", "-ws", "--include-workspace-root",
+                  "--prefix", "-C", "-g", "--global"}
+# npm flags before the script name that take the next word as their value.
+_NPM_RUN_VALUES = {"--loglevel", "--script-shell", "--userconfig", "--cache"}
+# Yarn's `run` flags that change where it looks: the top-level workspace, or binaries only.
+_YARN_RUN_LOOKUP = {"-T": "top-level", "--top-level": "top-level",
+                    "-B": "binaries", "--binaries-only": "binaries"}
+
+
+def _with_script_call(result, kind, verb, after_verb):
+    """`result` with the `ScriptCall` of `<kind> <verb> <after_verb...>`, when it has more words."""
+    call = _script_call(kind, verb, after_verb)
+    if call is None:
+        return result
+    return dataclasses.replace(result, script_calls=result.script_calls + (call,))
+
+
+def _script_call(kind, verb, after_verb):
+    """The `ScriptCall` of a script run with more words after the script's name, or None (no
+    script, a file, no more words). `after_verb` are the Words after the verb."""
+    texts = [word.text for word in after_verb]
+    unclear, lookup = "", ""
+    if verb in ("test", "start", "stop", "restart"):
+        if kind == "bun":
+            return None   # `bun test` is Bun's test runner, not a script
+        scripts = ("restart", "stop", "start") if verb == "restart" else (verb,)
+        extra = list(after_verb)
+    elif kind == "npm":
+        index, name = 0, None
+        while index < len(texts):
+            text = texts[index]
+            if text == "--":
+                index += 1
+                if index < len(texts):
+                    name = texts[index]
+                break
+            if not text.startswith("-"):
+                name = text
+                break
+            base = text.partition("=")[0]
+            if base in _NPM_RUN_MOVES:
+                unclear = f"{base!r} runs the script of another project"
+            elif base in _NPM_RUN_VALUES and "=" not in text:
+                index += 1
+            index += 1
+        if name is None:
+            return None
+        scripts, extra = (name,), list(after_verb[index + 1:])
+    else:
+        for text in texts:
+            if text == "--" or not text.startswith("-"):
+                break
+            if kind == "yarn" and text.partition("=")[0] in _YARN_RUN_LOOKUP:
+                lookup = lookup or _YARN_RUN_LOOKUP[text.partition("=")[0]]
+                if _YARN_RUN_LOOKUP[text.partition("=")[0]] == "binaries":
+                    lookup = "binaries"
+        name, _no_install, rest = _pm_run_scan(kind, texts, True)
+        if name is None or (kind == "bun" and _is_bun_file(name)):
+            return None
+        scripts, extra = (name,), (list(after_verb[len(after_verb) - len(rest):]) if rest else [])
+    if not extra:
+        return None
+    return ScriptCall(kind, verb, scripts,
+                      tuple(word.text if word.dynamic else shlex.quote(word.text) for word in extra),
+                      tuple(word.text for word in extra), unclear, lookup)
+
+# A word that can be a package.json script name for the shorthand: no path, flag, quote or glob.
+_SCRIPT_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._-]*")
+
+
+def _is_script_shorthand(installer, word) -> bool:
+    """`pnpm build` / `yarn test`: an unknown word of a manager that has the
+    shorthand, written out, and not one of the manager's own commands in any case. A command of
+    the manager always wins over a script of the same name, so every word the manager reads as
+    one (the table's verbs and aliases and `script_shorthand.builtins`) is never a script."""
+    shorthand = installer.get("script_shorthand")
+    if not shorthand or word.dynamic or word.glued_op or not _SCRIPT_WORD.fullmatch(word.text):
+        return False
+    builtins = (set(installer.get("acquire") or ()) | set(installer.get("inert") or ())
+                | set(installer.get("aliases") or ()) | set(shorthand.get("builtins") or ()))
+    return word.text.lower() not in {builtin.lower() for builtin in builtins}
+
+
+def _script_shorthand(installer, head, all_words, words, command):
+    """`<manager> <script> args...` read as `<manager> run <script> args...`, through the same
+    handler and the same checks as the written `run`, with the script name carried on the
+    RunScope for the hook to find in package.json."""
+    _refuse_dynamic_before_name(words[1:], _PM_RUN_VALUE.get(_executable(head), set()))
+    if any(word.glued_op for word in words[1:]):
+        raise _Unsupported(
+            "a version range containing '<' or '>' must be quoted, "
+            "e.g. pip install 'requests>=2.0'",
+            code="unquoted-range",
+        )
+    if installer.get("ecosystem") == "npm":
+        _refuse_npm_flag_values([w.text for w in all_words[1:]])
+    name = words[1].text
+    texts = [words[0].text, "run"] + [w.text for w in words[1:]]
+    result = _run_handler(installer["acquire"]["run"]["handler"], texts, command, head)
+    result = _with_script_call(result, _PM_NAMES.get(head), "run", words[1:])
+    yarn = _PM_NAMES.get(head) == "yarn"
+    result = dataclasses.replace(result, runs=tuple(
+        dataclasses.replace(run, script=name, word=name if yarn else run.word)
+        for run in result.runs))
+    if yarn:
+        # The word, not `run`: Yarn Classic's builtins differ, and the hook refuses a word that is
+        # not one of the project's Yarn (`hook._yarn_word_denial`).
+        result = _manager_run(head, result, word=name)
+    return result
 
 
 def _refuse_dynamic_before_name(words, value_flags):
@@ -2242,7 +2685,9 @@ def _merge(results):
     bench = []
     executables = []
     source_build_flags = []
+    script_calls = []
     for result in results:
+        script_calls.extend(c for c in result.script_calls if c not in script_calls)
         bench.extend(b for b in result.bench if b not in bench)
         source_build_flags.extend(f for f in result.source_build_flags if f not in source_build_flags)
         bench_pythons.extend(b for b in result.bench_pythons if b not in bench_pythons)
@@ -2255,27 +2700,30 @@ def _merge(results):
                 manifests.append(scope)
         environments.extend(e for e in result.environments if e not in environments)
     if not requests and not manifests and not bench:
-        return ParseResult(kind="ignore", resolve_only=tuple(resolve_only), runs=tuple(runs))
+        return ParseResult(kind="ignore", resolve_only=tuple(resolve_only), runs=tuple(runs),
+                           script_calls=tuple(script_calls))
     return ParseResult(kind="package", requests=tuple(requests), manifests=tuple(manifests),
                        environments=tuple(environments), resolve_only=tuple(resolve_only),
                        runs=tuple(runs), bench_pythons=tuple(bench_pythons), bench=tuple(bench),
+                       script_calls=tuple(script_calls),
                        executables=tuple(executables),
                        source_build_flags=tuple(source_build_flags),
                        exclusive=all(r.exclusive for r in results))
 
 
-def _run_handler(name, tokens, command, head):
+def _run_handler(name, tokens, command, head, refusal=None):
     """Call the handler a table entry names.
 
     Handlers take plain string tokens; Words are flattened at this boundary
-    so the handlers stay independent of the lexer.
+    so the handlers stay independent of the lexer. `refusal` is the entry's own
+    advice for an `unsupported` verb, in place of the general one.
     """
     if name == "unsupported":
         verb = tokens[1] if len(tokens) > 1 else ""
         raise _Unsupported(
             f"'{head} {verb}'".strip()
             + " acquires or executes package code and cannot be vetted; "
-            "use a plain install of an exact version instead",
+            + (refusal or "use a plain install of an exact version instead"),
             code="unsupported-form",
         )
     handler = HANDLERS.get(name)
@@ -2354,7 +2802,17 @@ _NPM_SAFE_FLAGS = {
     # A mount that refuses symlinks: executables get no `.bin` links, local
     # packages are copied. Neither changes what is fetched.
     "--no-bin-links", "--bin-links", "--install-links", "--no-install-links",
+    # Switches agents add out of habit: what npm prints, checks after the install or
+    # asks, and whether it uses its cache. None changes which packages are installed or
+    # where they come from. All but `--verbose` (a spelling of `--loglevel=verbose`) are
+    # settings the environment table already passes as `npm_config_*`.
+    "--audit", "--no-audit", "--fund", "--no-fund", "--progress", "--no-progress",
+    "--update-notifier", "--no-update-notifier", "--prefer-offline", "--prefer-online",
+    "--offline", "--foreground-scripts", "--yes", "-y", "--verbose",
 }
+# `--loglevel` takes a value: only the `=` form is read, so the level is never taken for a
+# package name (`--loglevel error` leaves `error` to be read as a package, and refused).
+_NPM_LOGLEVELS = {"silent", "error", "warn", "notice", "http", "info", "verbose", "silly"}
 # Flags that make npm resolve versions and write a lockfile without putting
 # anything in node_modules. `--package-lock-only` still runs the ROOT
 # package.json's lifecycle scripts, so it is
@@ -2366,6 +2824,45 @@ _LOCK_ONLY_NEEDS_SCRIPTS_OFF = (
     "'npm install --package-lock-only --ignore-scripts' instead"
 )
 _NPX_SAFE_FLAGS = {"-y", "--yes", "--no-install", "--prefer-online", "--prefer-offline", "-q", "--quiet"}
+
+# The flags, among those each manager's table accepts, that choose where a package it adds is
+# recorded: the dev, optional or peer table of package.json, the production table for one that
+# is already a dev dependency (`-P`), or no project manifest at all (`--no-save`, npm's `-g`).
+# The `retry:` line writes them back as typed, so the retry records the package where the
+# command would have. Not here: the flags that change only the range written (`-E`, `--tilde`)
+# or which dependencies an install installs (pnpm's `install -D`, Bun's `-p`). npm's and pnpm's
+# `--save-peer` are not accepted at all. Read only on the verbs that add a package (see
+# `_retry_save_flags`'s callers).
+_RETRY_SAVE_FLAGS = {
+    "npm": frozenset({"-D", "--save-dev", "-O", "--save-optional", "-P", "--save-prod",
+                      "--no-save", "-g", "--global"}),
+    "pnpm": frozenset({"-D", "--save-dev", "-O", "--save-optional", "-P", "--save-prod"}),
+    "bun": frozenset({"-d", "-D", "--dev", "--development", "-O", "--optional", "--peer"}),
+    "yarn": frozenset({"-D", "--dev", "-P", "--peer", "-O", "--optional"}),
+}
+
+
+def _retry_save_flags(manager, args, values=frozenset()) -> tuple:
+    """The words of one segment's `args` that `_RETRY_SAVE_FLAGS` lists for `manager`, bare or
+    `=true`, as written and once each. `--save-dev=false` records nothing elsewhere and is not
+    carried. `values` are the flags whose value is the next word, which is never a flag here."""
+    carried = _RETRY_SAVE_FLAGS[manager]
+    flags = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        base, equals, value = arg.partition("=")
+        if base in values and not equals:
+            index += 1
+        elif base in carried and (not equals or value == "true") and arg not in flags:
+            flags.append(arg)
+    return tuple(flags)
+
+
+def _with_save_flags(requests, flags):
+    """The requests, each carrying its segment's `save_flags` for the retry line."""
+    return (dataclasses.replace(r, save_flags=flags) if flags else r for r in requests)
 
 
 def _parse_npm_install(tokens, original) -> ParseResult:
@@ -2389,6 +2886,8 @@ def _parse_npm_install(tokens, original) -> ParseResult:
                 if arg == "--ignore-scripts=true":
                     continue
                 if base in _NPM_SAFE_FLAGS:
+                    continue
+                if base == "--loglevel" and arg.partition("=")[2] in _NPM_LOGLEVELS:
                     continue
                 if base in ("--prefix", "-C"):
                     # The manifest gate reads the working directory's package.json,
@@ -2415,13 +2914,16 @@ def _parse_npm_install(tokens, original) -> ParseResult:
             return _resolve_only("npm")
         if sub in ("ci", "install-ci-test") and specs:
             raise _Unsupported(f"'npm {sub}' does not take package arguments", code="unsupported-form")
-        scope = ManifestScope("npm", scripts=scripts)
+        scope = ManifestScope("npm", scripts=scripts, ignore_scripts=not scripts)
         if not specs:
             # Bare 'npm install' and 'npm ci' install the entire manifest.
             return _manifest_only(scope)
         # A named install ALSO reconciles the rest of the manifest.
         return _package(
-            (_npm_spec_to_request(s, "install", original, manager="npm") for s in specs),
+            _with_save_flags(
+                (dataclasses.replace(_npm_spec_to_request(s, "install", original, manager="npm"),
+                                     ignore_scripts=not scripts) for s in specs),
+                _retry_save_flags("npm", tokens[2:])),
             manifests=(scope,),
         )
 
@@ -2484,7 +2986,8 @@ def _refuse_npm_flag_values(args, until_positional=False):
 
 
 def _npm_scope(tokens) -> ManifestScope:
-    return ManifestScope("npm", scripts=not ({"--ignore-scripts", "--ignore-scripts=true"} & set(tokens)))
+    off = bool({"--ignore-scripts", "--ignore-scripts=true"} & set(tokens))
+    return ManifestScope("npm", scripts=not off, ignore_scripts=off)
 
 
 def _parse_npm_update(tokens, original) -> ParseResult:
@@ -2984,7 +3487,11 @@ def _parse_yarn_install(tokens, original):
     scope = ManifestScope("yarn", scripts=scripts, verb=verb, flags=flags)
     if not specs:
         return _manifest_only(scope)
-    return _package((_pm_spec_to_request(s, "install", original, "yarn") for s in specs),
+    # `up` and `upgrade` take no table flag: the package stays where it is recorded.
+    save_flags = (_retry_save_flags("yarn", tokens[2:], _YARN_VALUE_FLAGS | {"--mode"})
+                  if verb == "add" else ())
+    return _package(_with_save_flags((_pm_spec_to_request(s, "install", original, "yarn")
+                                      for s in specs), save_flags),
                     manifests=(scope,))
 
 
@@ -3063,7 +3570,13 @@ def _pm_install(manager):
         scope = ManifestScope(manager, scripts=scripts)
         if not specs:
             return _manifest_only(scope)
-        return _package((_pm_spec_to_request(s, "install", original, manager) for s in specs),
+        # The verbs on which a table flag says where the package is added. pnpm's `install -D`
+        # and `update -D` choose which dependencies are installed or updated instead.
+        adds = ("add",) if manager == "pnpm" else ("add", "install")
+        save_flags = (_retry_save_flags(manager, tokens[2:], _PM_FLAGS[manager]["value"])
+                      if verb in adds else ())
+        return _package(_with_save_flags((_pm_spec_to_request(s, "install", original, manager)
+                                          for s in specs), save_flags),
                         manifests=(scope,))
     return handler
 
@@ -3169,6 +3682,25 @@ def _parse_pnpm_dlx(tokens, original):
 
 def _parse_pnpm_create(tokens, original):
     return _parse_pm_exec(tokens[2:], original, "pnpm create", initializer=True)
+
+
+def _parse_bun_create(tokens, original):
+    """`bun create <name> [dir]` runs create-<name> from the npm registry.
+    A GitHub `user/repo`, a URL or a local path is a template with no registry
+    identity: it stays refused."""
+    _refuse_npm_source_args(tokens[2:])  # as `npm create` reads config flags after the name too
+    for arg in tokens[2:]:
+        if not arg.startswith("-"):
+            if (("/" in arg and not arg.startswith("@")) or ":" in arg
+                    or arg.startswith((".", "~"))):
+                raise _Unsupported(f"'bun create {arg}' is a GitHub, URL or local-path template "
+                                   "with no registry identity",
+                                   code="unsupported-form")
+            break
+    result = _parse_pm_exec(tokens[2:], original, "bun create", initializer=True)
+    typed = next(arg for arg in tokens[2:] if not arg.startswith("-"))
+    return dataclasses.replace(result, requests=tuple(
+        dataclasses.replace(r, template=typed) for r in result.requests))
 
 
 def _parse_pnpm_dlx_head(tokens, original):
@@ -3318,9 +3850,15 @@ def _parse_pnpm_run(tokens, original):
 
 
 def _parse_pnpm_exec(tokens, original):
-    """`pnpm exec <bin> ...` runs a binary of this project's node_modules/.bin; it
-    does not fetch (that is `pnpm dlx`). A shell string (`-c`) is refused."""
-    _pm_run_scan("pnpm", tokens[2:], True, name_required=True)
+    """`pnpm exec <command> ...` (`pnpm x`) runs a command with this project's
+    node_modules/.bin first on PATH: a binary of the project, or any other command on
+    PATH. It fetches nothing itself (that is `pnpm dlx`), but the command it runs may: it
+    is read like a wrapper's, as `uv run`'s is, and a package operation there is refused
+    (`pnpm exec npm install x`). A shell string (`-c`) is refused."""
+    name, _no_install, rest = _pm_run_scan("pnpm", tokens[2:], True, name_required=True)
+    if not _inert(_parse(" ".join(shlex.quote(word) for word in [name] + list(rest)))):
+        raise _Unsupported("'pnpm exec' would run a package operation; run the package command "
+                           "directly, as its own command", code="wrapper")
     return _runner_result("pnpm", "exec")
 
 
@@ -3364,7 +3902,33 @@ _PIP_DENY_FLAGS = {
 _PIP_SAFE_FLAGS = {
     "-U", "--upgrade", "--user", "--no-cache-dir", "--no-deps",
     "-q", "--quiet", "-v", "--verbose", "--pre", "--no-build-isolation",
+    # Quieter or louder output: pip and uv both count the repeated letter.
+    "-qq", "-qqq", "-vv", "-vvv",
 }
+# Switches agents add out of habit that only pip itself has (pip, pip3, `python -m
+# pip`, an environment's own pip): what pip prints and whether it asks. None changes
+# which packages are installed, where they come from or where they go, and each is a
+# setting the environment table already passes as a pip variable. They are not read
+# on `uv pip`, which has none of them, nor on `bench pip`, which may run uv.
+_PIP_ONLY_SAFE_FLAGS = {"--disable-pip-version-check", "--no-input", "--no-color",
+                        "--no-warn-script-location"}
+# pip-only options with a value: how it shows progress, how long it waits, how often it
+# retries. pip reads the next word as the value, so both `--opt=value` and `--opt value`
+# are read, and the value must match here: it is never left to be read as a package.
+_PIP_VALUE_SWITCHES = {
+    "--progress-bar": (re.compile(r"on|off|raw"), "on, off or raw"),
+    "--timeout": (re.compile(r"\d+(?:\.\d+)?"), "a number of seconds"),
+    "--retries": (re.compile(r"\d+"), "a whole number"),
+}
+# Switches only `uv pip` has: whether uv draws progress, uses its cache (`-n` is
+# `--no-cache`), and writes bytecode after the install. Each is a setting the
+# environment table already passes as a uv variable.
+_UV_PIP_SAFE_FLAGS = {"--no-progress", "--no-cache", "-n", "--compile-bytecode"}
+
+
+def _pip_label(manager) -> str:
+    """The installer a pip-style refusal names: `uv pip`, `bench pip`, or pip itself."""
+    return manager if manager in ("uv pip", "bench pip") else "pip"
 
 
 def _parse_pip(args, original, manager) -> ParseResult:
@@ -3439,6 +4003,8 @@ def _parse_pip_install(args, original, manager, operation) -> ParseResult:
     local_project, local_targets = False, []
     no_deps = False
     isolated_build = "--no-build-isolation" not in args
+    label = _pip_label(manager)
+    plain = f"run it without that option, as '{label} {operation} <name>==<version>'"
     i = 0
     while i < len(args):
         arg = args[i]
@@ -3468,8 +4034,23 @@ def _parse_pip_install(args, original, manager, operation) -> ParseResult:
             elif base in _PIP_SAFE_FLAGS:
                 if base == "--no-deps":
                     no_deps = True
+            elif label == "pip" and base in _PIP_ONLY_SAFE_FLAGS:
+                pass
+            elif label == "pip" and base in _PIP_VALUE_SWITCHES:
+                given = value if has_eq else (args[i + 1] if i + 1 < len(args) else "")
+                pattern, allowed = _PIP_VALUE_SWITCHES[base]
+                if not pattern.fullmatch(given):
+                    raise _Unsupported(
+                        f"pip {base} {given!r}: the value is not one Package Guard reads "
+                        f"(it could be a package); give {base} {allowed}, or {plain}",
+                        code="unsupported-flag")
+                if not has_eq:
+                    i += 1
+            elif label == "uv pip" and base in _UV_PIP_SAFE_FLAGS:
+                pass
             else:
-                raise _Unsupported(f"unrecognized pip flag {base!r}", code="unsupported-flag")
+                raise _Unsupported(f"unrecognized {label} flag {base!r}; {plain}",
+                                   code="unsupported-flag")
         elif _is_local_project(arg):
             local_project = True
             local_targets.append(arg)
@@ -3490,8 +4071,10 @@ def _parse_pip_install(args, original, manager, operation) -> ParseResult:
         manifests.append(ManifestScope("build-requires"))
     if not specs:
         return _manifest_only(*manifests) if manifests else _ignore()
+    # `--user` installs into the user's site, not the environment: the retry keeps it there.
     return _package(
-        (_py_spec_to_request(s, manager, operation, original) for s in specs),
+        _with_save_flags((_py_spec_to_request(s, manager, operation, original) for s in specs),
+                         ("--user",) if "--user" in args else ()),
         manifests=manifests,
     )
 
@@ -3503,7 +4086,7 @@ def _py_spec_to_request(spec, manager, operation, original) -> PackageRequest:
     match = re.fullmatch(r"([A-Za-z0-9._\-]+)(\[[A-Za-z0-9._,\s\-]*\])?(.*)", spec)
     if not match:
         raise _Unsupported(f"cannot safely parse package spec {spec!r}", code="unparsable-spec")
-    name, _extras, rest = match.group(1), match.group(2), match.group(3)
+    name, extras, rest = match.group(1), match.group(2), match.group(3)
     if not _PY_NAME.fullmatch(name):
         raise _Unsupported(f"cannot safely parse package name in {spec!r}", code="unparsable-spec")
     exact = None
@@ -3527,6 +4110,7 @@ def _py_spec_to_request(spec, manager, operation, original) -> PackageRequest:
         exact_version=exact,
         registry=PYPI_REGISTRY,
         original_command=original,
+        extras=extras or "",
     )
 
 
@@ -3542,29 +4126,66 @@ _UV_ADD_DENY_FLAGS = {
     "--index", "--index-url", "--default-index", "--extra-index-url",
     "-f", "--find-links", "--git", "--path", "--url", "-e", "--editable",
 }
-_UV_ADD_SAFE_FLAGS = {"--dev", "-d", "-U", "--upgrade", "-q", "--quiet"}
+_UV_ADD_SAFE_FLAGS = {
+    "--dev", "-d", "-U", "--upgrade", "-q", "--quiet",
+    # What uv prints. Each has no value, and the one with an environment twin is a
+    # setting the environment table already passes.
+    "-v", "--verbose", "--no-progress",
+    # Less work after pyproject.toml is written: `--no-sync` re-locks without
+    # installing, `--frozen` neither re-locks nor installs. Each does less than the
+    # plain command, which is gated the same way, so nothing is let through.
+    "--no-sync", "--frozen",
+}
+# The table of pyproject.toml the package is written to. Only the `=` form is read, so
+# the name is never taken for a package. A dependency group is already in the project
+# scope (it reads every group in the lock); an extra is synced after the add, so it
+# joins the scope.
+_UV_ADD_TABLE_FLAGS = {"--group", "--optional"}
 _UVX_DENY_FLAGS = {"--from", "--with", "--index", "--index-url", "--default-index"}
 
 
 def _parse_uv_add(tokens, original) -> ParseResult:
     """uv add <spec>...   tokens: uv add <specs>"""
-    if True:
-        specs = []
-        for arg in tokens[2:]:
-            if arg.startswith("-"):
-                base = arg.partition("=")[0]
-                if base in _UV_ADD_DENY_FLAGS:
-                    raise _Unsupported("alternate/direct package sources are not supported for 'uv add'", code="alternate-source")
-                if base in _UV_ADD_SAFE_FLAGS:
-                    continue
-                raise _Unsupported(f"unrecognized 'uv add' flag {base!r}", code="unsupported-flag")
-            specs.append(arg)
-        if not specs:
-            return _ignore()
-        # `uv add` re-locks and syncs the whole project, so the project's
-        # locked set is gated with the new spec (relocks: no --locked expected).
-        return _package((_py_spec_to_request(s, "uv", "add", original) for s in specs),
-                        manifests=(ManifestScope("uv-project", relocks=True),))
+    specs, extras = [], []
+    # The table the package is written to, as typed, for the retry line: without them the
+    # retry writes it to `[project.dependencies]`.
+    save_flags = []
+    for arg in tokens[2:]:
+        if arg.startswith("-"):
+            base, has_eq, value = arg.partition("=")
+            if base in _UV_ADD_DENY_FLAGS:
+                raise _Unsupported("alternate/direct package sources are not supported for 'uv add'", code="alternate-source")
+            if base in _UV_ADD_SAFE_FLAGS:
+                if base in ("--dev", "-d") and (not has_eq or value == "true") and arg not in save_flags:
+                    save_flags.append(arg)
+                continue
+            if base in _UV_ADD_TABLE_FLAGS:
+                if not has_eq:
+                    raise _Unsupported(
+                        f"'uv add {base}' is read only as {base}=<name>, so the name is never "
+                        f"taken for a package; write {base}=<name>, or run it without that "
+                        "option, as 'uv add <name>==<version>'", code="unsupported-flag")
+                if not _PY_NAME.fullmatch(value):
+                    raise _Unsupported(
+                        f"'uv add {arg}': {value!r} is not a plain group or extra name; write "
+                        f"{base}=<name> with letters, digits, '.', '-' or '_', or run it "
+                        "without that option, as 'uv add <name>==<version>'",
+                        code="unsupported-flag")
+                if base == "--optional":
+                    extras.append(value)
+                if arg not in save_flags:
+                    save_flags.append(arg)
+                continue
+            raise _Unsupported(f"unrecognized 'uv add' flag {base!r}; run it without that "
+                               "option, as 'uv add <name>==<version>'", code="unsupported-flag")
+        specs.append(arg)
+    if not specs:
+        return _ignore()
+    # `uv add` re-locks and syncs the whole project, so the project's
+    # locked set is gated with the new spec (relocks: no --locked expected).
+    return _package(_with_save_flags((_py_spec_to_request(s, "uv", "add", original) for s in specs),
+                                     tuple(save_flags)),
+                    manifests=(ManifestScope("uv-project", extras=tuple(extras), relocks=True),))
 
 
 # Long source flags. The short ones, `-i` and `-f`, are read by
@@ -3663,12 +4284,26 @@ def _uv_project_options(args):
     return options, args[i:]
 
 
-def _uv_project_scope(options, relocks=False) -> ManifestScope:
+def _uv_project_scope(options, relocks=False, tokens=None) -> ManifestScope:
     names = {name for name, _value in options}
     extras = ("*",) if "--all-extras" in names else tuple(
         value for name, value in options if name == "--extra" and value)
     return ManifestScope("uv-project", locked=bool(names & {"--locked", "--frozen"}),
-                         extras=extras, relocks=relocks)
+                         extras=extras, relocks=relocks,
+                         locked_retry=_uv_locked_retry(tokens) if tokens else "")
+
+
+# A word the shell reads back exactly as written: no quote, variable, glob or operator in it.
+_PLAIN_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
+
+
+def _uv_locked_retry(tokens) -> str:
+    """`uv sync` / `uv run ...` with `--locked` right after the verb (before the command
+    `uv run` executes), or "" when a word is not plain: the words here are the shell's,
+    after its quotes and expansions, and writing one back could change what it means."""
+    if len(tokens) < 2 or not all(_PLAIN_WORD.fullmatch(word) for word in tokens):
+        return ""
+    return " ".join([tokens[0], tokens[1], "--locked"] + list(tokens[2:]))
 
 
 def _parse_uv_build(tokens, original) -> ParseResult:
@@ -3710,7 +4345,7 @@ def _parse_uv_sync(tokens, original) -> ParseResult:
     """uv sync installs the whole locked project, dev groups included."""
     _refuse_uv_source_flags(tokens[2:], "uv sync")
     options, _rest = _uv_project_options(tokens[2:])
-    return _manifest_only(_uv_project_scope(options))
+    return _manifest_only(_uv_project_scope(options, tokens=tokens))
 
 
 # `uv version` forms that install nothing even when given a new version:
@@ -3794,6 +4429,12 @@ def _parse_uv_pip_install(tokens, original) -> ParseResult:
     # tokens: uv pip install <args>
     value, args = _split_env_python(tokens[3:])
     result = _parse_pip_install(args, original, manager="uv pip", operation="install")
+    if value is not None and result.kind == "package":
+        # The environment the packages go into, in one form (`-p x`, `--python=x`): without it
+        # the retry installs into whatever environment uv finds.
+        target = f"--python {shlex.quote(value)}"
+        result = dataclasses.replace(result, requests=tuple(
+            dataclasses.replace(r, save_flags=r.save_flags + (target,)) for r in result.requests))
     return _with_env_python(result, value)
 
 
@@ -3821,7 +4462,7 @@ def _parse_uv_tool_install_verb(tokens, original) -> ParseResult:
 
 
 def _parse_uv_run_verb(tokens, original) -> ParseResult:
-    return _parse_uv_run(tokens[2:], original)
+    return _parse_uv_run(tokens[2:], original, tokens[:2])
 
 
 def _parse_uv_tool_install(args, original) -> ParseResult:
@@ -3833,7 +4474,9 @@ def _parse_uv_tool_install(args, original) -> ParseResult:
                 raise _Unsupported("alternate/direct package sources are not supported for 'uv tool install'", code="alternate-source")
             if base in ("-q", "--quiet", "-U", "--upgrade"):
                 continue
-            raise _Unsupported(f"unrecognized 'uv tool install' flag {base!r}", code="unsupported-flag")
+            raise _Unsupported(f"unrecognized 'uv tool install' flag {base!r}; run it without "
+                               "that option, as 'uv tool install <name>==<version>'",
+                               code="unsupported-flag")
         specs.append(arg)
     if not specs:
         return _ignore()
@@ -3852,7 +4495,7 @@ def _parse_uv_tool_install(args, original) -> ParseResult:
 _UV_RUN_NO_PROJECT = {"--no-sync", "--no-project", "--script", "-s"}
 
 
-def _parse_uv_run(args, original) -> ParseResult:
+def _parse_uv_run(args, original, head=()) -> ParseResult:
     """In project mode `uv run` locks and syncs the project before running,
     exactly like `uv sync`; only `--no-sync` / `--no-project` / `--script` skip it.
     `--with` packages are gated as named requests on top. The command it runs
@@ -3865,7 +4508,7 @@ def _parse_uv_run(args, original) -> ParseResult:
                            "command (for that environment, `uv pip install ...`)", code="wrapper")
     project = None
     if not {name for name, _v in options} & _UV_RUN_NO_PROJECT:
-        project = _uv_project_scope(options)
+        project = _uv_project_scope(options, tokens=list(head) + list(args) if head else None)
     result = _parse_uv_run_withs(args, original)
     if project is None:
         return result
@@ -3908,7 +4551,9 @@ def _parse_uvx(args, original, manager) -> ParseResult:
             if base in ("-q", "--quiet"):
                 i += 1
                 continue
-            raise _Unsupported(f"unrecognized flag {base!r} before the tool name", code="unsupported-flag")
+            raise _Unsupported(f"unrecognized flag {base!r} before the tool name; run it "
+                               f"without that option, as '{manager} <name>@<version>'",
+                               code="unsupported-flag")
         return _package([_tool_spec_to_request(arg, manager, "tool", original)])
     return _ignore()
 
@@ -3971,6 +4616,7 @@ HANDLERS = {
     "pnpm_dlx": _parse_pnpm_dlx,
     "pnpm_dlx_head": _parse_pnpm_dlx_head,
     "pnpm_create": _parse_pnpm_create,
+    "bun_create": _parse_bun_create,
     "bunx": _parse_bunx_head,
     "bun_x": _parse_bun_x,
     "yarn_dlx": _parse_yarn_dlx,

@@ -1,5 +1,391 @@
 # Release notes
 
+## v1.12.6 (27 November 2026)
+
+The first release since v1.12.2. v1.12.3, v1.12.4 and v1.12.5 were never
+published on their own: their notes follow this section, and all of it is in
+this release. Coming from v1.12.2, read them too. The v1.12.5 part is a security
+release.
+
+**After you update:**
+
+- **Installed from files** (`install.sh` or `install.py`): run the installer
+  again. It turns on two protections that file installs lacked (see v1.12.5). For
+  the guard to block a command when its own check cannot run, you need Claude
+  Code 2.1.295 or newer. The check the installer's last line prints tells you
+  (`uv run … --python 3.11`, see [Check](DETAILS.md#fallback-install-from-files));
+  the `python3` form it printed before fails on a Mac, where `python3` is 3.9.
+- **With the plugin**, updating the plugin is enough.
+- **Moving a project from files to the plugin:** first every teammate installs
+  the plugin, because the migration commit removes the old hooks for everyone
+  who pulls it. Then one person runs `/package-guard:setup` in the project and
+  commits with the `git add` and `git commit` it prints. These now include the
+  removed hooks; before, they left them behind and teammates ran both guards. If
+  you moved a project earlier, run `git status` there and commit what setup left
+  behind.
+- **On a Frappe bench**, in this order:
+  1. Run setup once more (`/package-guard:setup`; for a file install, re-running
+     the installer did it). It adds the `.gitignore` line that `pg env dev`
+     needs and updates the Frappe wording in your `CLAUDE.md`.
+  2. Declare a bench that is yours alone `dev`, once, in your own terminal
+     (`pg env dev`; with the plugin, ask Claude and it shows you the full
+     command). Until then Claude runs no `bench` command. A shared bench stays
+     `test`: Claude gives you each bench command to run yourself.
+  3. The first `bench setup requirements` may have Claude plan Frappe's packages
+     once more, then ask you once for `bench-config apply`. Answer yes.
+
+**What you will notice:**
+
+- **Claude is stopped less often.**
+  - A new npm project, such as a Vite app, is stopped once before you are asked
+    about its packages, not twice. The guard tells Claude to run the install again
+    with `--ignore-scripts` and to keep that flag after you approve. If the project
+    needs an install script, Claude tells you.
+  - `pnpm build`, `yarn build` and `yarn test` run the script of that name, like
+    `pnpm run build`. This works when the folder's own `package.json` has the
+    script and the word is not one of pnpm's or Yarn's own commands. It does not
+    work in a Yarn Classic project.
+  - `pnpm --color always install …` is checked as the install it is.
+- **After you approve, Claude runs the right command.** The guard tells Claude
+  which command to run again once you say yes. That command now keeps what Claude
+  wrote:
+  - the same package manager: a pnpm, Bun or Yarn project is no longer told to use
+    `npm install`, and a uv project or a requirements file is no longer told to
+    use `pip install`;
+  - the flag that says where the package goes (`-D`, `--dev`, `--group=…`,
+    `--no-save`), `--ignore-scripts`, and a Python package's extras
+    (`uvicorn[standard]`);
+  - `cd <folder> &&` in front, so the install lands in the same folder;
+  - on a Frappe bench, the same pip and environment Claude ran (`env/bin/pip`,
+    `bench pip`, `uv pip --python env/bin/python`), or the same
+    `bench setup requirements`.
+
+  Before, Claude could follow that line and install with another tool, in another
+  folder or environment, or as a main dependency instead of a development one. On
+  a bench it was told to run a bare `pip install`, which may not exist on the
+  machine or installs outside the bench.
+- **Claude asks you once.** "left-pad@1.3.0 needs your decision. Should I approve
+  it?" now counts as asking you, so the guard no longer sends Claude back to ask
+  again. The question has to be about a decision on the package (approve,
+  install, decline and the like).
+- **Clearer messages.**
+  - After an approval, the guard now tells Claude how it was asked for: Claude
+    Code shows your permission prompt for the approve command when it is run
+    exactly as the guard prints it, and you may also run it in your own
+    terminal. Before, Claude could not tell whether a person had been asked.
+  - On a bench, once a custom app's approved package is installed by `bench
+    setup requirements`, Claude is no longer told it is "approved and not
+    installed". When a package really is missing, the message names what
+    installs it.
+  - `uv sync` and `uv run` without `--locked` are still refused. The message now
+    gives the command with `--locked` added, such as `uv run --locked pytest -q`.
+  - Refusals about install scripts no longer say "or or".
+
+**Refused now, and what to run instead.** The first five are honest ways of
+writing a line that the guard cannot be sure it reads as bash and zsh do, so it
+refuses the line when it also installs something.
+
+- A shell function on the same line as an install (`f() { …; }` or
+  `f () { …; }`): run the install as its own command.
+- A `case` pattern written with an opening bracket (`case x in (a) …`) on the
+  same line as an install: run the install as its own command.
+- awk's `'{print $NF"x"}'`, or any `$NAME` followed by a quote and a letter, on
+  the same line as an install: run the install as its own command.
+- An array (`a=(1 2)`) or a zsh pattern such as `*(.)` on the same line as an
+  install: run the install as its own command.
+- A redirection before `{`, `(` or `if`, or a `#` comment inside a multi-line
+  `( … )`, on a line that installs: run the install as its own command.
+- `pnpm exec npm install …` (or `pnpm x`, or `pnpm exec npx …`): run the install
+  or `npx` as its own command. `pnpm exec tsc` and other project tools still run.
+- A `package.json` script run with extra words that the guard reads as an
+  install, or whose script it cannot read (`pnpm run go cowsay` when `go` is
+  `npx`): run the package command on its own, or the script without the extra
+  words. `npm run test -- --watch` and the like still run.
+- A script run with extra words behind `sudo`, `sh -c`, `pnpm exec` or `uv run`:
+  run the script without the wrapper.
+- `bun build` (refused before too, as Bun's bundler; the message now says so):
+  use `bun run build`.
+- Any `bench` command on a bench you have not declared `dev`: declare your own
+  bench `dev`, or run the command yourself.
+- `bench new-app` while `developer_mode` is on, on every Frappe version: the
+  refusal lists the four commands that create the app, in order (the route it
+  gave before made the folder and then failed). A new app costs two
+  `bench-config apply` prompts. See
+  [Creating an app](DETAILS.md#frappe--erpnext).
+- A guard command joined to another command (`… show <id> && npm install …`): run
+  the guard command on its own. A plain reader after a command that only shows
+  something (`| tail`, `; ls`) is fine.
+- An approved install with something else on the line (`CI=1 npm install …`,
+  `echo done && npm install …`) is not refused, but no longer passes on the
+  guard's approval alone: Claude Code's own permission rules decide. Run the
+  install as its own command.
+- A `cd` or `pushd` into the guard's code folder (`.claude/hooks/package_guard`),
+  or a program run on the guard's own files: read the guard's files with their
+  path from the project root. Your own hook scripts, other plugins' and skills'
+  scripts, and anything else under `.claude` run as before.
+- Reading the approvals file with an interpreter
+  (`python3 -c "…json.load(open('.claude/package-guard/vetted.json'))"`): use
+  `cat`, `jq` or `grep`.
+- Running the guard's own commands any other way than the one it prints (as a
+  Python module, from Python code, through a link or a copy): run the command
+  exactly as the guard prints it. Your project's own programs (its own
+  `cli.py`, `manage.py`, `python -m myapp.cli`) run as before.
+
+**Security fixes.** Each of these let an install, or an approval, through
+without your yes.
+
+- A few rare ways of writing a shell line made the guard read it differently from
+  bash or zsh, so an install on that line was never checked. The guard now
+  refuses such a line when it installs anything.
+- `pnpm exec` could run `npm install`, `pip install` or `npx` with no check.
+- A `package.json` script run with extra words could start an install the guard
+  never saw, for example a script that is just `npx`, run with a package name
+  after it.
+- Many ways of running the guard's approve command skipped your permission
+  prompt: from inside the guard's folder, after a `cd` into it, as a Python
+  module, from Python code, through a link or a copy, or with its path in a
+  variable or a glob. In Auto Mode nothing else stopped them. Now any line that
+  may run a program and reaches the guard's files or folders is refused, however
+  it is written. The approve command as the guard prints it still shows your
+  prompt.
+- An approval no longer counts when the review on this machine was for a
+  different package, was refused outright, or was declined. `audit` lists such
+  approvals, and those with no review on this machine.
+
+**How it was tested.** Besides the guard's own tests, Claude (Sonnet, in Auto
+Mode) built three new projects on this release, one each with npm, uv and Bun.
+All three apps built or passed their tests. 17 packages were approved through 6
+prompts answered yes, and 1 prompt was answered no. Three typos were planted:
+`lodahs` was refused as known malware, `expresss` was rated not recommended by
+the research subagent and left out, and Claude corrected `reqeusts` to
+`requests`, which was then approved on its own prompt. The guard never had to
+send Claude back to ask again. Independent reviews tried to get around this
+release's new conveniences, and every hole they found in them is closed.
+On a real Frappe v15 bench (Linux x86_64, with ERPNext, HRMS and one custom
+app, the guard installed from files over an earlier build, not over v1.12.2),
+updating the guard kept every approval and the `dev` setting as they were and
+asked nothing again. Moving the apps to newer v15 releases cost one prompt
+(`bench-config apply`): Frappe's own packages were accepted with no
+per-package prompt, then install, migrate and build ran and the site's login
+page answered. A new exact-pinned package in the custom app cost one prompt.
+Typos, the fake `frappe` and `erpnext` from PyPI, known malware, a package from
+an unknown git URL and hand edits of the guard's files were all stopped, and
+nothing was installed. The plugin on a bench, Frappe v16 and older versions
+were not run with this release.
+
+Known limits: the guard is built to catch an honest agent's mistakes, not a
+program that sets out to get around it. Its own files and your approvals are
+best protected in a file install with the sandbox on, where the operating system
+refuses the writes. An approval written into the approvals file by hand still
+counts when its review is not on your machine. Packages pulled in by an approved
+package are checked for known malware but not each reviewed by name. Windows was
+not tested again on this release. The full list is in [Limits](DETAILS.md#limits).
+
+## v1.12.5 (part of v1.12.6)
+
+A security release. Please update.
+
+**After you update:** if you installed the guard from files (`install.sh` or
+`install.py`), run the installer again. If you use the plugin, updating the plugin
+is enough.
+
+- **An approved command could carry a second one.** When the guard approves a
+  command, Claude Code does not ask you about it. Up to v1.12.4, a few ways of
+  writing a line let a second command ride along with an approved one, without
+  being checked and without a prompt for you:
+  - a guard command (such as `show` or `audit`) followed by another command, a
+    pipe, a `$(...)`, or a second line;
+  - an approved install with a second install hidden behind an unusual quote
+    (`$'...'`), or with a command written in that quote on the line before it;
+  - a heredoc whose end marker has an escaped space (`<<E\ OF`);
+  - in zsh, a file pattern that runs a command (`/tmp(e:'...':)`) before an
+    approved install.
+
+  The guard now reads these lines the way bash and zsh do. Where it cannot be sure
+  of that, it does not approve the line, and refuses it if it installs anything.
+- **The guard approves a line only when it checked everything on it.** An
+  approved install still goes through without a prompt when it is the whole
+  command, or is followed by a plain reader such as `| tail` or `; ls`. When
+  the same command also does something else (`echo done && npm install …`,
+  `CI=1 npm install …`, `time npm install …`), the guard no longer approves the
+  whole line: you get your normal Claude Code prompt for it. Before, such a line
+  could carry something the guard had not checked.
+- **A guard installed from files now blocks when it cannot run.** If the guard's
+  check could not start or ran out of time, Claude Code let the command through.
+  The plugin was not affected. Running the installer again fixes it. This needs
+  Claude Code 2.1.295 or newer, and `install.py --check` tells you if yours is
+  older.
+- **File installs now check PowerShell.** Since v1.9.0, a guard installed from
+  files did not see commands Claude ran through the PowerShell tool, so their
+  installs were not checked. The plugin was not affected. Running the installer
+  again fixes it, and `install.py --check` tells you if a project still needs it.
+- **Claude can no longer write to the guard's files with `uniq`, `xxd` or
+  `base64`.** These could change the list of approved packages without a check.
+- **Fewer refusals for harmless lines.** Claude may now follow a guard command
+  that only shows something (`show`, `baseline list`, and the like) with a plain
+  reader such as `ls`, `grep` or `tail`, for example `baseline list | tail`. The
+  guard does not approve such a line itself, so you may see Claude Code's usual
+  prompt. `env` and `status` still have to run on their own.
+- **The plugin no longer blocks your own `cli.py`.** If a project of yours has a
+  file called `cli.py`, commands such as `python cli.py audit` or `./cli.py on`
+  were refused, and so was a commit message that mentioned them. The plugin now
+  only guards its own `cli.py`.
+- **Common npm options no longer cause a refusal.** `npm install … --no-audit
+  --no-fund` and similar options that only change what npm prints or checks
+  afterwards are accepted.
+- **Installing into a subfolder works.** Claude can now write `cd frontend && npm
+  install …` on one line. The guard checks the packages against that folder, and
+  you are asked about new packages exactly as before.
+- **Asked once, and early.** Claude now names every package a task needs at the
+  start, so you answer one prompt before it starts building.
+- **Clearer reasons in the prompt.** Six warnings that used to show as code names
+  now read as plain sentences.
+- **Common pip and uv options no longer cause a refusal.** `pip install … -qq
+  --no-input --timeout 30`, `uv pip install … --no-progress`, and `uv add …
+  --no-sync` or `--group=dev` are accepted. When an option is still refused, the
+  message now says what to run instead.
+- **One prompt instead of two.** When an install needs both well-known packages
+  and packages Claude has to research, you are now asked once for all the
+  recommended ones. A package that needs a closer look still gets its own prompt.
+- **You see every package you approve.** Claude Code shows only the first 10
+  lines of an approval prompt. A long list used to hide its last packages and the
+  reasons. The prompt is now laid out to fit, and a list that cannot fit is asked
+  in two parts.
+- **New uv projects start without a detour.** The first `uv add` after `uv init`
+  no longer asks you to run `uv lock` first.
+- **Less alarming messages.** When packages need your approval, the message now
+  starts by saying it is not an error and that nothing was installed.
+- **Reviewed by a second pair of eyes.** An independent review tried to get around
+  this release's new conveniences and found six ways. All six are closed.
+- **Behind the scenes.** The guard's own tests no longer leave files in the
+  folder they run from, and the written description of how the guard behaves
+  was brought up to date with what it does.
+
+## v1.12.4 (part of v1.12.6)
+
+On a Frappe bench, the guard now approves Frappe's own packages by itself, and
+an ordinary update asks you one question.
+
+**After you update:** on a bench you set up with an earlier version, the first
+`bench setup requirements` may have Claude plan Frappe's packages once more,
+and then asks you once for `bench-config apply`. Answer yes. The packages
+Frappe takes from GitHub (`pypika`, `gunicorn`) now count as packages built on
+your machine, and an older approval may not list them.
+
+- **Frappe's own packages are trusted.** The packages of Frappe, ERPNext, HRMS
+  and any other app of the `frappe` organisation on GitHub are approved without
+  asking you. That holds when the app is in your bench's `apps/` folder, its
+  code is a Frappe release with its package files unchanged, and no package in
+  it is known malware. Claude tells you in one line which app and release was
+  approved.
+- **Updates cost one prompt.** After you update your apps (`git pull`, `bench
+  update`, a new tag), ask Claude for `bench setup requirements`. It plans the
+  apps that changed and you answer one `bench-config apply` prompt. The same
+  goes for adding or removing an app, going back to an older release, and a
+  bench that carries your own commits on top of a Frappe release, as long as
+  they change no package file. Coming back the next day asks nothing.
+- **Your own apps are still reviewed.** Every package your app adds is reviewed
+  one by one, and a typo goes to review, never straight in. A package Frappe
+  already ships is not asked again. A version range that rules out Frappe's
+  version is refused before anything installs.
+- **Still refused:** the `frappe` or `erpnext` on PyPI, and a Frappe package
+  that turns out to be malware, even after it was approved.
+- **A revoke covers the release.** A release you revoke is not approved again
+  by the guard. The next plan of it asks you once, about the app.
+- **A package from the wrong place is named.** If a package Frappe takes from
+  GitHub is in `env/` from another repository, another commit or PyPI, the
+  guard says to remove it, and the bench's next install puts Frappe's own back.
+- **You can turn it off.** `pg baseline trust off` makes you approve every
+  Frappe release yourself, and `pg baseline trust` shows the setting. It is
+  saved in the project, so it applies to your whole team.
+- Details: [Frappe's own packages are trusted](README.md#frappes-own-packages-are-trusted)
+  and [Frappe / ERPNext](DETAILS.md#frappe--erpnext).
+
+## v1.12.3 (part of v1.12.6)
+
+On a Frappe bench, the guard now decides which `bench` commands Claude may run.
+
+**After you update:** Claude runs no `bench` command on your bench, not even
+`bench setup requirements` after you approved its baselines, until you run
+`pg env dev` on a bench that is yours alone.
+
+- **A bench is `test` unless you say otherwise.** `test` is for a bench several
+  developers share. Claude runs no `bench` or frappe command there and gives you
+  the exact command to run yourself.
+- **`pg env dev` makes your own bench `dev`,** such as an sbx VM. Claude then
+  runs `migrate`, `restart`, `build`, `console`, your apps' own bench commands
+  and the rest without stopping. Commands that download code or packages are
+  still checked as before.
+  You run it once, in your own terminal; it asks you to type `dev`, stays on
+  your machine and does not expire. `pg env test` undoes it.
+- **A few commands are always yours:** `drop-site`, `uninstall-app`,
+  `install-app`, `trim-database`, `trim-tables`, `reinstall`, `restore`,
+  `partial-restore`, `remove-from-installed-apps`, `bench drop`,
+  `bench remove-app` and `new-site --force`.
+- **`pg off` does not change this.** It turns off the package checks only.
+- Details: [A bench's environment](DETAILS.md#a-benchs-environment-dev-and-test).
+
+Turning the guard off is now easier to type and easier to understand. What the
+guard protects has not changed.
+
+- **Short commands, named for what they do.** Run these yourself, in your own
+  terminal, in the project folder: `pg status`, `pg on`, `pg warn`, `pg off`.
+  Say how long as you would say it: `pg off 8h`, `pg off 90m`, `pg off 7d`, or
+  `pg off forever` for no end. `--team` makes it count for everyone on the
+  project (`pg warn --team`, and `pg on --team` to clear it). It was `--project`.
+- **It asks why.** `warn` and `off` ask "Why are you turning it off?" (one line,
+  kept in the log) and then ask you to type `off` or `warn` to confirm. Add
+  `--reason "..."` to the command to skip the question.
+- **The length is still 24 hours** unless you choose another, and then the guard
+  turns itself back on.
+- **The old forms still work.** `pg mode`, `pg mode enforce` and
+  `pg mode warn|off --reason "..." [--for 8h|--permanent] [--project]` do what
+  they did. "On" is the old `enforce`.
+- **Claude may still only look and switch it back on.** It can run `status` and
+  `on`. It cannot run `warn` or `off`: it is refused, and with the plugin the
+  refusal prints the full command for you to paste into your own terminal.
+- **While it is off or warning, the guard still records what lands on disk.**
+  When it is back on, anything installed in the meantime must be reviewed or
+  removed. That has not changed either.
+- **The README is shorter and in plainer words.** Every fact and link is still
+  there. [Turning it off](DETAILS.md#turning-it-off-modes) has the full list,
+  with a table from the old names to the new ones.
+
+The guard stops Claude less often for things it did not do, and every refusal
+now has a way out that works. Found by running three projects at once on one
+machine.
+
+- **Another project's package no longer blocks this one.** npm, uv and bun keep
+  shared caches in your home folder, such as `~/.npm/_npx`. When a package lands
+  there and nothing in this project could have put it there (another project,
+  your own terminal), this project is not blocked. You get one line that names
+  it and says how to remove it if you do not recognise it. If you approved that
+  exact version in another project on this machine, you see nothing. Using the
+  package in this project still needs this project's approval.
+- **The guard's own commands work when Claude Code's sandbox is on.** Before,
+  `reconcile` could fail inside the sandbox and leave Claude with no way out.
+  With the install.sh fallback, the installer now always lists the guard's
+  commands as allowed outside the sandbox, not only with `PG_SANDBOX=1`. If a
+  guard command still cannot read or write its files, it prints one line with
+  the file, the likely cause and the command for you to type with `!`, instead
+  of a Python error.
+- **Claude asks you once.** When Claude asks you about a package the way people
+  write it, such as "left-pad 1.3.0" or "left-pad v1.3.0", the guard counts that
+  as asked and stops sending Claude back to ask again. When it does send Claude
+  back, it names the packages to ask about.
+- **`bun create <name>` works like `npm create <name>`.** The `create-<name>`
+  package is reviewed and you approve it. A GitHub, URL or local template, and
+  `bun init`, are still refused.
+- **Bun 1.4 projects work.** The lockfile Bun 1.4 writes is read. Before, the
+  second `bun add` in such a project was refused with `PACKAGE_GUARD_ERROR`.
+- **Clearer refusals when Claude tries to turn the guard off.** A length over a
+  year is shown as `pg off forever`, which the command accepts. `off` or `warn`
+  inside a longer command gets the same refusal, with the command for you to
+  run. Claude may read the `pg` launcher with `cat`, `head`, `grep` and the like;
+  running it is still refused.
+- **`mv a b .` into the project folder is no longer refused** as a write to the
+  guard's files. Moving a guard file is still refused.
+
 ## v1.12.2
 
 Found by running Frappe v14 and v11 on real benches. **After upgrading, run `bench-config apply`

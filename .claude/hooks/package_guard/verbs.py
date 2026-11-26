@@ -27,6 +27,11 @@ WRAPPER_GRAMMAR = TABLE.get("wrapper_grammar") or {}
 INERT_HEADS = set(TABLE.get("inert_heads") or ())
 # Heads that only read and print (generator: READ_ONLY_HEADS). Stricter than INERT_HEADS.
 READ_ONLY_HEADS = set(TABLE.get("read_only_heads") or ())
+# Of those, the options or operands with which a head writes, sets a variable or runs a
+# program (generator: READ_ONLY_EXCEPTIONS): a list of options, "second-operand" or "any-operand".
+READ_ONLY_EXCEPTIONS = TABLE.get("read_only_exceptions") or {}
+# The readers that may follow the guard CLI's read-only form (generator: CHAIN_READERS).
+CHAIN_READERS = set(TABLE.get("chain_readers") or ())
 STRING_RUNNERS = set(TABLE.get("string_runners") or ())
 STDIN_SHELLS = TABLE.get("stdin_shells") or {}
 CD_COMMANDS = set(TABLE["cd_commands"])
@@ -396,6 +401,69 @@ def _build_hint():
 
 
 ACQUISITION_HINT = _build_hint()
+
+# The text a shell's quote removal and operators make of a command word: a line
+# continuation joins, `$'x'` and `$"x"` lose their `$`, quotes and backslashes go (`n""pm`,
+# `b\un`, `'bunx'` read `npm`, `bun`, `bunx`), and a redirection or grouping character
+# (`<&-npm`, `a=()npm`, `(bunx`) ends the word before it.
+_CONTINUATION = re.compile(r"\\\n")
+_QUOTED_DOLLAR = re.compile(r"\$(?=['\"])")
+_QUOTING = re.compile(r"['\"\\]")
+# A descriptor number goes with its `<&-` (`npm 0<&-i x` runs `npm i x` in bash), and a
+# heredoc operator with its delimiter (`npm<<F i x` runs `npm i x` when no body follows).
+_WORD_ENDS = re.compile(r"(?<!\w)\d*[<>]&-|(?<!<)<<(?!<)-?[ \t]*[^\s;&|<>()]+|[<>(){}]")
+# A heredoc delimiter is one shell word, so a quoted or escaped space stays inside it:
+# `npm<<E\ F i x` and `npm<<'E F' i x` run `npm i x`. Read before the quoting is removed.
+_HEREDOC = re.compile(r"""(?<!<)<<(?!<)-?[ \t]*(?:\\.|'[^']*'|"[^"]*"|[^\s;&|<>()\\'"])+""", re.DOTALL)
+# What expands to nothing where no value is set: `pi$@p` and `n${X}pm` run `pip` and `npm`.
+_EXPANSIONS = re.compile(r"\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?$!-]")
+
+
+_ANSI_C = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.DOTALL)
+_ANSI_C_ESCAPE = re.compile(
+    r"\\(?:([abeEfnrtv\\'\"?])|([0-7]{1,3})|x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})"
+    r"|U([0-9A-Fa-f]{1,8})|c(.)|(.))", re.DOTALL)
+_ANSI_C_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+                  "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def _ansi_c(body):
+    """What bash makes of the body of `$'...'`: escapes decoded, and nothing after a NUL
+    (bash ends the string there, so `n$'\\0'px` runs `npx`)."""
+    def one(match):
+        simple, octal, hexa, short, long_, control, other = match.groups()
+        if simple:
+            return _ANSI_C_SIMPLE[simple]
+        if control is not None:
+            return chr(ord(control) & 0x1f)
+        if other is not None:
+            return "\\" + other
+        number = int(octal, 8) if octal else int(hexa or short or long_, 16)
+        try:
+            return chr(number)
+        except (ValueError, OverflowError):
+            return ""
+    decoded = _ANSI_C_ESCAPE.sub(one, body)
+    return decoded.split("\0", 1)[0]
+
+
+def unquoted(text):
+    """`text` with the shell's quoting removed and operator characters read as spaces."""
+    text = _CONTINUATION.sub("", text)
+    text = _ANSI_C.sub(lambda m: _ansi_c(m.group(1)).replace("'", "").replace('"', ""), text)
+    text = _QUOTED_DOLLAR.sub("", text)
+    text = _HEREDOC.sub(" ", text)
+    return _WORD_ENDS.sub(" ", _QUOTING.sub("", text))
+
+
+def hints_acquisition(text) -> bool:
+    """`ACQUISITION_HINT` on `text` as written, again on `unquoted(text)`, and again with
+    every parameter expansion removed first, so a package manager's name written with
+    quotes, backslashes or an empty expansion in it cannot hide in text the parser does
+    not read as words (a line it could not lex, what a shell is fed on standard input).
+    For refusals only: a match never makes anything pass."""
+    return bool(ACQUISITION_HINT.search(text) or ACQUISITION_HINT.search(unquoted(text))
+                or ACQUISITION_HINT.search(unquoted(_EXPANSIONS.sub("", text))))
 
 
 def _verb_words():

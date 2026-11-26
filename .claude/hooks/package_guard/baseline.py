@@ -46,6 +46,11 @@ GIT_OWNERS_DEFAULT = ("frappe", "quilljs")
 GIT_HOSTS_DEFAULT = ("github.com",)
 BASELINE_PLAN_DEADLINE = 600
 BASELINE_FETCH_CONCURRENCY = 8
+# Owner trust: a baseline of an app in the bench whose repository
+# this owner holds, at a tag or a release branch, is approved by `baseline plan` itself.
+TRUSTED_APP_OWNER = "frappe"
+OWNER_TRUST_BY = f"owner-trust:{TRUSTED_APP_OWNER}"
+RELEASE_BRANCH_PATTERN = r"^(version-[0-9]+(-hotfix)?|develop|main)$"
 # The cache `cli.py audit` writes is read by the hook for at most this long.
 AUDIT_CACHE_SECONDS = 24 * 3600
 # Frappe app names that are local in every bench and every plan,
@@ -62,6 +67,8 @@ PROPOSALS_DIRNAME = "proposals"
 OWNERS_FILENAME = "git-owners.json"
 AUDIT_CACHE_FILENAME = "audit-cache.json"
 MALWARE_LATCH_FILENAME = "malware-latch.json"
+REVOKED_FILENAME = "revoked.json"
+SUPERSEDED_FILENAME = "superseded.json"
 
 _JOINT_KEYS = {"git_url", "commit", "names", "version", "release"}
 IDENTITY_KEYS = ("schema_version", "kind", "app", "base", "manifests", "python", "js", "legacy")
@@ -295,7 +302,11 @@ def shape_problems(doc) -> list:
     need(isinstance(doc.get("legacy"), dict), "legacy is not an object")
     approval = doc.get("approval")
     if approval is not None:
-        need(isinstance(approval, dict) and approval.get("approved_by") == "human"
+        need(isinstance(approval, dict)
+             and (approval.get("approved_by") == "human"
+                  or approval.get("approved_by") == OWNER_TRUST_BY
+                  and isinstance(doc.get("app"), dict)
+                  and (repo_parts(doc["app"].get("git_url")) or ("",))[0] == TRUSTED_APP_OWNER)
              and isinstance(approval.get("review_id"), str) and _ID.match(approval["review_id"])
              and isinstance(approval.get("approved_at"), str) and _DATE.match(approval["approved_at"])
              and isinstance(approval.get("allowed_builds"), list)
@@ -384,6 +395,125 @@ def _load_latch(root):
     return data["latched"]
 
 
+def revoked_path(root) -> Path:
+    return baselines_dir(root) / REVOKED_FILENAME
+
+
+def load_revoked(root):
+    """The ids a person revoked, which owner trust never approves again, or None
+    when the file cannot be read: which the caller treats as every id being revoked."""
+    try:
+        data = json.loads(revoked_path(root).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("revoked"), list):
+        return None
+    return {bid for bid in data["revoked"] if isinstance(bid, str)}
+
+
+def _revoked_releases(root) -> dict:
+    """{id: [git_url, commit]} the revoke record names for each revoked id (records written before a
+    revoke recorded its release have none)."""
+    try:
+        data = json.loads(revoked_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    found = data.get("releases") if isinstance(data, dict) else None
+    return {bid: list(rel) for bid, rel in (found or {}).items()
+            if isinstance(bid, str) and isinstance(rel, list) and len(rel) == 2 and all(isinstance(x, str) for x in rel)}
+
+
+def _save_revoked(root, ids, releases=None) -> None:
+    """The revoked ids, and the release each one is a plan of: the record travels with the repository, the
+    proposals folder may not."""
+    known = {**_revoked_releases(root), **(releases or {})}
+    _write_json(revoked_path(root), {"schema_version": SCHEMA_VERSION, "revoked": sorted(ids),
+                                     "releases": {bid: known[bid] for bid in sorted(ids) if bid in known}})
+
+
+def _release(doc) -> tuple:
+    return (doc["app"]["git_url"], doc["app"]["commit"])
+
+
+def revoked_plans_of(root, doc, ids=None) -> list:
+    """The revoked ids that are plans of the same release as `doc` (its repository at its commit). A revoke
+    is a person's decision about that release: a later plan of it gets another id when the bench's other
+    apps moved, and must not be approved by owner trust for that. The release comes from the revoke record,
+    else from the revoked plan's document; one with neither is matched by its id alone."""
+    ids = load_revoked(root) if ids is None else ids
+    releases = _revoked_releases(root)
+    found = []
+    for bid in sorted(ids or ()):
+        release = tuple(releases[bid]) if bid in releases else None
+        if release is None:
+            try:
+                release = _release(load(root, bid, proposal=True))
+            except BaselineError:
+                continue
+        if release == _release(doc):
+            found.append(bid)
+    return found
+
+
+def clear_revoked(root, baseline_id_, doc=None) -> None:
+    """A person approved the baseline: owner trust may approve that id, and other plans of its release
+    (`doc`), again after a later revoke."""
+    ids = load_revoked(root)
+    if ids is None:
+        return
+    gone = {baseline_id_} | (set(revoked_plans_of(root, doc, ids)) if doc is not None else set())
+    if ids & gone:
+        _save_revoked(root, ids - gone)
+
+
+def superseded_path(root) -> Path:
+    return baselines_dir(root) / SUPERSEDED_FILENAME
+
+
+def load_superseded(root):
+    """{old id: id of the later approval of the same app that replaced it}, or None when the file
+    cannot be read: the caller then treats nothing as superseded (every approved baseline stays a
+    candidate, which can only cost a clash, never an approval)."""
+    try:
+        data = json.loads(superseded_path(root).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):
+        return None
+    found = data.get("superseded") if isinstance(data, dict) else None
+    if not isinstance(found, dict):
+        return None
+    return {old: new for old, new in found.items() if isinstance(old, str) and isinstance(new, str)}
+
+
+def _save_superseded(root, mapping) -> None:
+    _write_json(superseded_path(root), {"schema_version": SCHEMA_VERSION, "superseded": dict(sorted(mapping.items()))})
+
+
+def supersede(root, approved: dict) -> list:
+    """The approval just written replaces every other approved baseline of the same app folder (the same
+    `dir_name` and repository): those stop covering the app, so an older plan of it can never be the one
+    a bench is checked against, and they stay approved, so what they put into the env is still accounted
+    for (nothing they listed turns into an unreviewed package). Returns the ids it superseded."""
+    mapping = load_superseded(root)
+    if mapping is None:
+        mapping = {}
+    before = dict(mapping)
+    mapping.pop(approved["id"], None)
+    replaced = []
+    for doc in load_approved(root)[0]:
+        if doc["id"] == approved["id"] or doc["id"] in mapping:
+            continue
+        if (doc["app"]["dir_name"], doc["app"]["git_url"]) == (approved["app"]["dir_name"], approved["app"]["git_url"]):
+            mapping[doc["id"]] = approved["id"]
+            replaced.append(doc["id"])
+    if mapping != before:
+        _save_superseded(root, mapping)
+    return sorted(replaced)
+
+
 def clear_latch(root, baseline_id_) -> None:
     """A person revoked or re-approved the baseline: the malware revocation ends here and nowhere else."""
     latched = _load_latch(root)
@@ -444,11 +574,19 @@ def list_ids(root, proposals=False) -> list:
     return _ids_in(proposals_dir(root) if proposals else baselines_dir(root))
 
 
-def load_approved(root):
+def load_approved(root, active_only=False):
     """([documents], [problems]): every approved baseline that verifies, and why
-    each file that does not was left out. An unreadable file covers nothing."""
+    each file that does not was left out. An unreadable file covers nothing.
+    `active_only` leaves out the ones a later approval of the same app superseded:
+    what may cover an app. Without it, every approval, as what accounts for the env."""
     docs, problems = [], []
+    superseded = load_superseded(root) if active_only else {}
+    if superseded is None:
+        problems.append(f"{SUPERSEDED_FILENAME} cannot be read, so no baseline counts as superseded")
+        superseded = {}
     for bid in list_ids(root):
+        if bid in superseded:
+            continue
         try:
             docs.append(load(root, bid))
         except BaselineError as exc:
@@ -478,15 +616,15 @@ def builds_digest(items) -> str:
     return hashlib.sha256("\n".join(sorted(items)).encode("utf-8")).hexdigest()
 
 
-def approve_document(doc: dict, now=None) -> dict:
+def approve_document(doc: dict, now=None, by="human") -> dict:
     """`doc` (a verified proposal) with its approval. The approval is outside the id,
     and it carries exactly the document's needs_build list and its digest: a person
     confirms the whole list in one typed act or approves nothing, so there is no
-    approval of some of the builds."""
+    approval of some of the builds. `by` is OWNER_TRUST_BY when owner trust approves."""
     approved = {k: v for k, v in doc.items() if k != "approvable"}
     builds = all_builds(doc)
     approved["approval"] = {
-        "review_id": doc["id"], "approved_at": now or store.utcnow(), "approved_by": "human",
+        "review_id": doc["id"], "approved_at": now or store.utcnow(), "approved_by": by,
         "allowed_builds": builds, "builds_sha256": builds_digest(builds),
     }
     return approved
@@ -507,7 +645,18 @@ def write_approved(root, approved: dict) -> Path:
 
 def revoke(root, baseline_id_) -> bool:
     """Withdraw an approval. The document returns to proposals, without its
-    approval; nothing is declined. True when an approval existed."""
+    approval; nothing is declined. True when an approval existed. The id is recorded as a
+    person's revocation, so owner trust does not approve it again."""
+    revoked = load_revoked(root)
+    if revoked is not None and baseline_id_ not in revoked and (baselines_dir(root) / f"{baseline_id_}.json").exists():
+        try:
+            release = {baseline_id_: list(_release(load(root, baseline_id_)))}
+        except BaselineError:
+            release = {}
+        _save_revoked(root, revoked | {baseline_id_}, release)
+    superseded = load_superseded(root)
+    if superseded and superseded.pop(baseline_id_, None) is not None:
+        _save_superseded(root, superseded)
     try:
         doc = load(root, baseline_id_)
     except BaselineError:
@@ -581,8 +730,83 @@ def load_owners(root):
 
 
 def save_owners(root, owners) -> None:
-    _write_json(owners_path(root), {"schema_version": SCHEMA_VERSION, "owners": sorted(set(owners)),
-                                    "hosts": list(GIT_HOSTS_DEFAULT)})
+    data = {"schema_version": SCHEMA_VERSION, "owners": sorted(set(owners)), "hosts": list(GIT_HOSTS_DEFAULT)}
+    if not owner_trust_on(root):
+        data["frappe_trust"] = "off"
+    _write_json(owners_path(root), data)
+
+
+def owner_trust_on(root) -> bool:
+    """Owner trust: an absent git-owners.json, or one without `frappe_trust`, is on; "on" is on;
+    "off", any other value, or a file that cannot be read is off."""
+    try:
+        data = json.loads(owners_path(root).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return data.get("frappe_trust", "on") == "on"
+
+
+def save_owner_trust(root, on: bool) -> None:
+    owners, hosts = load_owners(root)
+    data = {"schema_version": SCHEMA_VERSION, "owners": sorted(set(owners)), "hosts": list(hosts)}
+    if not on:
+        data["frappe_trust"] = "off"
+    _write_json(owners_path(root), data)
+
+
+def is_release_ref(ref: str) -> bool:
+    if ref.startswith("refs/tags/"):
+        return True
+    return ref.startswith("refs/heads/") and re.match(RELEASE_BRANCH_PATTERN, ref[len("refs/heads/"):]) is not None
+
+
+def is_bench_app(app_dir, root=None) -> bool:
+    """`app_dir` is `<bench>/apps/<x>`, inside the project when `root` is given, and holds a Frappe
+    app (a `<module>/hooks.py`). The plan checks the same in the fetched commit."""
+    path = Path(os.path.realpath(app_dir))
+    bench = bench_config.bench_root(path)
+    if bench is None or path.parent != bench / "apps":
+        return False
+    if root is not None and not path.is_relative_to(Path(os.path.realpath(root))):
+        return False
+    try:
+        return any((child / "hooks.py").is_file() for child in path.iterdir() if child.is_dir())
+    except OSError:
+        return False
+
+
+def owner_trust_problem(root, doc: dict, refs, app_dir=None, frappe_app=False) -> str | None:
+    """Why `baseline plan` may not approve `doc` itself, or None when owner trust
+    approves it. Every check that refuses a plan has already passed when this is asked.
+    `app_dir` is the folder planned with `--app`, None for the URL form and `import`;
+    `frappe_app` says the fetched commit holds a `<module>/hooks.py`."""
+    parts = repo_parts(doc["app"]["git_url"])
+    if parts is None or parts[0] != TRUSTED_APP_OWNER:
+        return f"only the owner {TRUSTED_APP_OWNER!r} is trusted; a person approves this one"
+    if not owner_trust_on(root):
+        return "owner trust is off in this project"
+    if app_dir is None or not frappe_app or not is_bench_app(app_dir, root):
+        return "only a plan of a Frappe app folder in the bench (--app apps/<x>) is trusted"
+    if not any(is_release_ref(r) for r in refs):
+        return "the commit is on no tag or release branch of " + doc["app"]["git_url"]
+    if doc.get("approvable") is False or doc["evidence"]["osv"]["malware"]:
+        return "OSV lists malware in it"
+    if pin_conflicts(doc["python"]["pins"]):
+        return "it pins one package to two versions"
+    latched = _load_latch(root)
+    if latched is None or doc["id"] in latched:
+        return "it was revoked for malware"
+    revoked = load_revoked(root)
+    if revoked is None or doc["id"] in revoked:
+        return "a person revoked it"
+    same = revoked_plans_of(root, doc, revoked)
+    if same:
+        return f"a person revoked {', '.join(same)}, a plan of this same release"
+    return None
 
 
 def edit_distance(a: str, b: str) -> int:
@@ -977,18 +1201,18 @@ def audit_problems(root, doc: dict, now=None, malware_only=False) -> list:
 def find_match(root, app_dir, now=None, tree=None, malware_only=False):
     """(baseline document, []) when an approved, usable baseline matches the app at
     `app_dir`; else (None, [reasons]). `reasons` are about the closest baseline,
-    which is the one for the same directory name."""
-    docs, load_problems = load_approved(root)
+    which is the one for the same directory name. A baseline a later approval of
+    the same app superseded is no candidate; of several that match, the latest
+    approval is the one (its pins were resolved with the bench as it is now)."""
+    docs, load_problems = load_approved(root, active_only=True)
     tree = tree if tree is not None else FsTree(app_dir)
     digests, problems = discover_manifests(tree)
     if problems:
         return None, problems
-    recorded_by = {}
-    for doc in docs:
-        recorded_by[doc["id"]] = {m["path"]: m["sha256"] for m in doc["manifests"]}
     reasons = []
+    docs = sorted(docs, key=lambda d: (d["approval"].get("approved_at") or "", d["id"]), reverse=True)
     for doc in docs:
-        if recorded_by[doc["id"]] == digests:
+        if {m["path"]: m["sha256"] for m in doc["manifests"]} == digests:
             bad = usable_problems(root, doc, now, malware_only=malware_only)
             if bad:
                 reasons.append(f"{doc['id']} matches but {'; '.join(bad)}")
@@ -1067,7 +1291,7 @@ def git_entries_ok(root, lock_dir, entry, now=None) -> str | None:
         return "it is not a GitHub codeload or git source"
     try:
         owners, _hosts = load_owners(root)
-        docs, _problems = load_approved(root)
+        docs, _problems = load_approved(root, active_only=True)
     except BaselineError as exc:
         return str(exc)
     if entry.owner not in owners:
@@ -1130,7 +1354,7 @@ def manifest_git_ok(root, directory, ecosystem, name, spec, now=None) -> str | N
     """
     try:
         owners, _hosts = load_owners(root)
-        docs, _problems = load_approved(root)
+        docs, _problems = load_approved(root, active_only=True)
     except BaselineError as exc:
         return str(exc)
     if ecosystem == "pypi":
@@ -1460,19 +1684,50 @@ def declared_dependencies(app_dir, local_names=(), specs=None):
     return declared, refused
 
 
+def _bench_pins(root, app_dir) -> dict:
+    """{"runtime"|"build": {name: version}} that the approved baselines covering the bench `app_dir` is in
+    pin without a marker: what bench installs for that name, whichever app asks for it."""
+    pins = {"runtime": {}, "build": {}}
+    bench = bench_config.bench_root(Path(app_dir).resolve())
+    if bench is None:
+        return pins
+    covered, _uncovered = baselines_for_bench(root, bench, malware_only=True)
+    for doc in covered.values():
+        for pin in doc["python"]["pins"]:
+            if not pin.get("markers"):
+                pins["build" if pin["section"] == "build" else "runtime"][normalize_py(pin["name"])] = pin["version"]
+    return pins
+
+
 def custom_app_problems(root, app_dir, local_names=()) -> dict:
     """The per-package review of a custom app. {"refused": [...],
     "unreviewed": [(ecosystem, name, version or None, where)]}: a name that is not
-    an exact pin, or is not vetted, needs a review; nothing here is ever covered
-    by a baseline."""
+    an exact pin, or is not vetted, needs a review. A Python name the bench's approved
+    baselines already pin is not reviewed again: that release is what bench installs for
+    it, and it is approved. When the app's declaration excludes that release, the app
+    cannot be installed beside the others, which is refused here rather than at install."""
     specs = []
     declared, refused = declared_dependencies(app_dir, local_names, specs)
+    pinned = _bench_pins(root, app_dir) if any(e == "pypi" for e, _n, _v, _w in declared) else {}
     unreviewed, seen = [], set()
     for ecosystem, name, version, where in declared:
         key = (ecosystem, name, version)
         if key in seen:
             continue
         seen.add(key)
+        if ecosystem == "pypi":
+            sections = (("build",) if where in (_BUILD_WHERE, _DEFAULT_BUILD_WHERE)
+                        else ("runtime", "build") if where == "setup.cfg" else ("runtime",))
+            have = [pinned[s][name] for s in sections if name in pinned.get(s, {})]
+            if have and len(have) == len(sections):
+                texts = [t for n, t, w in specs if n == name and w == where] or _installed_texts(specs, name)
+                excluded = [v for v in have if vetted_range_pick_of([v], texts) != v]
+                if not excluded:
+                    continue
+                refused.append(f"{where}: {name} is asked for as {' and '.join(texts)!r}, which excludes {excluded[0]}, "
+                               f"the release the bench's approved baselines pin for every app; a bench installs one "
+                               f"release of each package, so the app's requirement must admit {excluded[0]}")
+                continue
         if version is None:
             # A range is reviewed at one release: the newest approved one every declaration of the name
             # admits is what `config_input` pins, so it needs no review of another.
@@ -1516,6 +1771,11 @@ def covering(root, app_dir, local_names=(), now=None) -> dict:
     doc, reasons = find_match(root, app_dir, now)
     if doc is not None:
         return {"kind": "baseline", "baseline": doc}
+    stale = find_match(root, app_dir, now, malware_only=True)[0] if any(" matches but " in r for r in reasons) else None
+    if stale is not None:
+        # It matches and is approved; only its OSV audit is more than a day old. That is not "uncovered":
+        # the answer is the audit, which approves nothing, not a plan.
+        return {"kind": "audit", "baseline": stale, "reasons": reasons}
     try:
         owners = load_owners(root)[0]
     except BaselineError:
@@ -1972,30 +2232,34 @@ def config_input(root, bench, toolchain=(), no_symlinks=False, now=None):
     try:
         bc.constraint_lines(config)  # two baselines that disagree about a name refuse here, not at write time
     except bc.PinConflict as exc:
-        raise BaselineError(_clash_message(str(exc), covered)) from exc
+        raise BaselineError(_clash_message(root, str(exc), covered)) from exc
     return config
 
 
-def _clash_message(text, covered) -> str:
+def _clash_message(root, text, covered) -> str:
     """Plain words for two approved baselines of one bench that pin a package differently: which two,
-    which one to plan again (the later approved), and how."""
+    which one to plan again (the earlier approved: it was resolved before the bench changed), and how.
+    Its new approval replaces it (`supersede`), so nothing is revoked."""
     ids = list(dict.fromkeys(re.findall(r"bl-[0-9a-f]{12}", text)))
     by_id = {doc["id"]: (name, doc) for name, doc in covered.items()}
+
+    def again(bid):
+        app = by_id[bid][0]
+        return (f"Plan it again: `{store.cli_command(root, 'baseline', f'plan --app apps/{app}').rstrip()}`. Owner "
+                "trust approves a release of a Frappe app by itself; anything else is a proposal a person approves. "
+                f"The new approval replaces {bid}; nothing needs revoking.")
     if len(ids) == 1 and len(re.findall(r"bl-[0-9a-f]{12}", text)) > 1 and ids[0] in by_id:
         # one baseline against itself: planning it again with the same release gives the same id; only a
         # plan from a release that resolves an app as one set gives another
         return (text.split(": the constraint files")[0] + f". {ids[0]} (apps/{by_id[ids[0]][0]}) contradicts itself: "
-                "it was planned by an earlier release of Package Guard. Ask the user to plan the app again with "
-                f"this release (`cli.py baseline plan --app apps/{by_id[ids[0]][0]}`) and approve the new proposal; "
-                f"it resolves the app as one set, and the old baseline can then be revoked "
-                f"(`cli.py baseline revoke {ids[0]}`).")
+                "it was planned by an earlier release of Package Guard. " + again(ids[0]))
     known = [i for i in ids if i in by_id]
-    later = max(known, key=lambda i: (by_id[i][1].get("approval") or {}).get("approved_at") or "") if known else None
+    # The plan resolved against the older state of the bench: the earlier cutoff, then the earlier approval.
+    earlier = min(known, key=lambda i: (((by_id[i][1].get("python") or {}).get("compile") or {}).get("exclude_newer") or "",
+                                        (by_id[i][1].get("approval") or {}).get("approved_at") or "")) if known else None
     advice = ""
-    if later:
-        advice = (f" Plan the later one again, apps/{by_id[later][0]} ({later}): ask the user to revoke it "
-                  f"(`cli.py baseline revoke {later}`), then `cli.py baseline plan --app apps/{by_id[later][0]}`, "
-                  "which resolves it together with the other approved baselines of the bench, or says which "
-                  "packages cannot be shared; then the user approves it.")
+    if earlier:
+        advice = (f" {earlier} (apps/{by_id[earlier][0]}) is the earlier plan: it was resolved with other releases of "
+                  "the bench's apps. " + again(earlier))
     return (text.split(": the constraint files")[0] + ". A bench is one Python environment, so its approved "
             "baselines must agree on every package they share." + advice)

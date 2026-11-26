@@ -149,6 +149,36 @@ def _uv_lock_data(directory):
     return data, None
 
 
+def _uv_project_declares_nothing(directory) -> bool:
+    """True for a pyproject.toml that names nothing uv could install, alone in its tree.
+
+    That is what `uv init` writes for an application: a `[project]` table with an empty
+    `dependencies` list and nothing else. With no lock there is then nothing unpinned, so
+    the first `uv add` is judged on the packages it names. Anything that could bring a
+    package in -- a dependency, an extra, a group, a build backend, any `[tool]` table,
+    a project file or lock in a directory above (a workspace) -- keeps the refusal.
+    """
+    directory = Path(directory)
+    try:
+        with (directory / "pyproject.toml").open("rb") as handle:
+            data = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    project = data.get("project")
+    if not isinstance(project, dict) or project.get("dependencies") != []:
+        return False
+    if project.get("optional-dependencies") or project.get("dynamic"):
+        return False
+    if set(data) - {"project"} or (directory / "uv.toml").exists():
+        return False
+    try:
+        above = directory.resolve().parents
+    except OSError:
+        return False
+    return not any((parent / name).exists() for parent in above
+                   for name in ("pyproject.toml", "uv.lock", "uv.toml"))
+
+
 def _uv_root_dependency_names(root: dict, extras=()):
     """Every name the uv.lock root declares as its OWN dependency, in order.
 
@@ -191,7 +221,7 @@ def _uv_root_dependency_names(root: dict, extras=()):
     return names
 
 
-def uv_project_dependencies(directory, extras=()) -> tuple:
+def uv_project_dependencies(directory, extras=(), adds_named=False) -> tuple:
     """(resolved, unresolved) for a uv project, read from uv.lock.
 
     uv.lock records the root package with its direct dependencies by name, and
@@ -203,7 +233,10 @@ def uv_project_dependencies(directory, extras=()) -> tuple:
     """
     data, missing = _uv_lock_data(directory)
     if data is None:
-        return [], missing
+        # Only for `uv add <names>` (`adds_named`): `uv run` and `uv sync --script` can
+        # install what a script declares inline, which no manifest here shows.
+        return [], ([] if adds_named and missing and _uv_project_declares_nothing(directory)
+                    else missing)
 
     versions, roots, local = {}, [], set()
     for entry in data["package"]:

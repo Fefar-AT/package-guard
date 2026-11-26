@@ -4,8 +4,14 @@
 # ///
 """Package Guard CLI: show / approve / decline / undecline / revoke / reconcile / audit / mode.
 
-`mode` shows or changes the guard's mode (enforce, warn, off; see mode.py).
-Turning it down needs a person at a terminal; the hook refuses it from Claude.
+`status`, `on`, `warn` and `off` show or change the guard's mode (enforce, warn,
+off; see mode.py); `mode ...` is the same thing under its long name and is still
+accepted. Turning it down needs a person at a terminal; the hook refuses it from
+Claude.
+
+`env` shows or declares the bench's environment (dev or test; see
+environment.py). `env dev` needs a person at a terminal; the hook refuses it from
+Claude, and no mode changes what an environment allows.
 
 Every subcommand accepts one or more review ids — never a free-form package
 identity. The PreToolUse hook intercepts every state-changing verb and asks
@@ -24,6 +30,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from concurrent import futures
@@ -50,6 +57,7 @@ try:
     import bench_config  # noqa: E402
     import bench_gate  # noqa: E402
     import disk_guard  # noqa: E402
+    import environment as pg_environment  # noqa: E402
     import manifest as pg_manifest  # noqa: E402
     import mode as pg_mode  # noqa: E402
     import store  # noqa: E402
@@ -63,20 +71,28 @@ except Exception as _exc:  # pragma: no cover - exercised by test_import_guard
     sys.exit(2)
 
 USAGE = (
-    "usage: cli.py show <review-id>... | cli.py approve <review-id>... | "
+    "usage: cli.py status | cli.py on [--team] | "
+    "cli.py warn|off [90m|8h|7d|forever] [--reason <why>] [--team] | cli.py env [dev|test] | "
+    "cli.py show <review-id>... | cli.py approve <review-id>... | "
     "cli.py decline <review-id>... | cli.py undecline <review-id>... | "
     "cli.py revoke <review-id>... | cli.py reconcile | cli.py audit | "
     "cli.py baseline plan|show|approve|revoke|list|export|import ... | "
     "cli.py git-owners list|add|remove ... | "
     "cli.py bench-config apply|check [--bench <dir>] [--toolchain name==version]... [--no-symlinks] | "
-    "cli.py mode [enforce [--project] | warn|off --reason <why> [--project] "
-    "[--for 90m|8h|7d | --permanent]] "
+    "(the older name still works: cli.py mode [enforce [--project] | warn|off [--reason <why>] [--project] "
+    "[--for 90m|8h|7d | --permanent]]) "
     "(optionally `<subcommand> --root <project>` to name the project)"
 )
 _COMMANDS = ("show", "approve", "decline", "undecline", "revoke")
 # Take no arguments: each acts on state the guard already holds — whatever the
 # reconciliation layer has found on disk, and whatever vetted.json approves.
 _NO_ARGUMENT_COMMANDS = ("reconcile", "audit")
+# Printed once after a successful approve.
+# It states the gate, not who ran the command, which this process cannot tell.
+APPROVED_BY_USER = (
+    "Approval recorded. Claude Code runs this command behind the user's permission prompt only "
+    "when it is run exactly as Package Guard prints it; the user may also run it in their own "
+    "terminal.")
 # Warn this many days before the trust catalog expires. The catalog is never
 # refreshed automatically, so the audit is where a coming expiry is announced.
 _CATALOG_WARN_DAYS = 30
@@ -317,6 +333,11 @@ def _approve(root, reports) -> int:
         added = store.add_vetted(root, identity, review_id=report["review_id"], artifacts=artifacts)
         suffix = "" if added else " (was already vetted)"
         print(f"Approved {_label(identity)} from {identity['registry']}{suffix}")
+    # The agent that ran this sees only the lines above, never the prompt. This
+    # process cannot tell how it was started, so the line states the gate, not the
+    # event: the hook puts the form the guard prints behind the user's prompt,
+    # and a person may run it in a terminal (`pg`, `!`) with no hook.
+    print(APPROVED_BY_USER)
     return 0
 
 
@@ -400,9 +421,13 @@ def _reconcile_disk(root) -> int:
     It only OPENS reviews. It never writes vetted.json, so the approval gate is
     unchanged, and it never writes declined.json.
     """
-    result = disk_guard.reconcile(root, project_root=root, detected_by="cli")
+    result = disk_guard.reconcile(root, project_root=root, detected_by="cli",
+                                  may_raise_shared=lambda: bool(store.live_inflight(root)))
     for finding, reason in result.closed:
         print(f"Closed {finding['ecosystem']}:{finding['name']}@{finding['version']} ({reason})")
+    notice = disk_guard.render_notices(result.notices)
+    if notice:
+        print(notice)
     if not result.findings:
         print("Nothing unreviewed on disk.")
         return 0
@@ -582,6 +607,7 @@ def _audit_vetted(root) -> int:
             if any(i.startswith("MAL-") for i in ids):
                 malware.append(label)
     print(f"\n{checked} approved version(s) checked against OSV in {calls} batch call(s).")
+    _print_unreviewed_approvals(root, entries)
     for label in malware:
         entry = by_label.get(label) or {}
         rid = store.vetted_review_id(
@@ -592,6 +618,29 @@ def _audit_vetted(root) -> int:
     return 1 if malware else 0
 
 
+def _print_unreviewed_approvals(root, entries) -> None:
+    """Name the approvals that do not count, and those with no review report on this machine."""
+    void, orphans = [], []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        label = f"{entry.get('ecosystem')}:{entry.get('name')}@{entry.get('version')}"
+        why = store.approval_problem(root, entry)
+        if why:
+            void.append(f"  {label}: {why}")
+        elif not store.has_local_report(root, entry):
+            orphans.append(f"  {label} (review {entry.get('review_id')}, approved {entry.get('approved_at')})")
+    if void:
+        print("\nNOT COUNTED as approved (the review on this machine says otherwise); the package "
+              "needs a new review:")
+        print("\n".join(void))
+    if orphans:
+        print("\nApproved with no review report on this machine. A teammate's approval, or one made "
+              "before this machine kept its reports, looks like this; if you do not recognise one, "
+              "revoke it:")
+        print("\n".join(orphans))
+
+
 _MODE_VALUE_OPTIONS = ("--reason", "--for")
 _MODE_FLAG_OPTIONS = ("--project", "--permanent")
 _MODE_LOG_LINES = 10
@@ -599,8 +648,9 @@ _MODE_LOG_LINES = 10
 
 def _parse_mode(args):
     """(mode or None, {option: value}). Raises ValueError on anything else:
-    an unknown or repeated option, a second mode, a missing reason, or `--for`
-    with `--permanent`."""
+    an unknown or repeated option, a second mode, a blank reason, or `--for`
+    with `--permanent`. A missing reason is not an error here: a person at a
+    terminal is asked for it (`_mode_down`)."""
     chosen, options, i = None, {}, 0
     while i < len(args):
         token = args[i]
@@ -629,8 +679,8 @@ def _parse_mode(args):
     if chosen == "enforce" and set(options) - {"--project"}:
         raise ValueError("enforce takes only --project")
     if chosen in ("warn", "off"):
-        if not str(options.get("--reason") or "").strip():
-            raise ValueError(f'{chosen} needs a reason: --reason "<why>"')
+        if "--reason" in options and not str(options["--reason"]).strip():
+            raise ValueError(f'{chosen} needs a reason, not a blank one: --reason "<why>"')
         if "--for" in options and "--permanent" in options:
             raise ValueError("use --for or --permanent, not both")
     return chosen, options
@@ -651,6 +701,12 @@ def _mode_status(root) -> int:
                                ("scope", "mode", "reason", "by", "expires_at", "code", "command")
                                if entry.get(k) is not None)
             print(f"  {entry.get('at', '?')}  {entry.get('event', '?')}  {details}")
+    print("\nChange it (in your own terminal, not through Claude):")
+    for verb, args in (("on", ""), ("warn", "[8h|forever]"), ("off", "[8h|forever]")):
+        print("  " + store.human_command(root, verb, args))
+    print("`on` checks installs again, `warn` turns refusals into warnings, `off` stops "
+          "checking. Add --team to change it for everyone on the project (saved in "
+          ".claude/package-guard/mode.json, which you commit).")
     return 0
 
 
@@ -662,10 +718,10 @@ def _mode_enforce(root, scope) -> int:
     print(pg_mode.describe(current))
     if current.mode != "enforce" and current.scope == "project":
         print("The project setting still applies. To clear it:\n  "
-              + store.human_command(root, "mode", "enforce --project"))
+              + store.human_command(root, "on", "--team"))
     elif current.mode != "enforce" and current.scope == "local":
         print("Your personal setting still applies. To clear it:\n  "
-              + store.human_command(root, "mode", "enforce"))
+              + store.human_command(root, "on", ""))
     try:
         caught = disk_guard.follow_mode(root, current.mode)
         if caught:
@@ -700,11 +756,20 @@ def _mode_down(root, chosen, scope, options) -> int:
     # Claude's Bash tool has no terminal on stdin; the hook refuses this call
     # from Claude before it gets here, and this is the second lock.
     if not sys.stdin.isatty():
-        print(f"error: `mode {chosen}` must be run by a person in their own terminal. "
+        print(f"error: `{chosen}` must be run by a person in their own terminal. "
               "Claude's commands, and `!` commands in Claude Code, have no terminal to "
               "confirm in; open a separate terminal window. Nothing was changed.",
               file=sys.stderr)
         return 1
+    reason = options.get("--reason")
+    if reason is None:
+        try:
+            reason = input(f"Why are you turning it {chosen}? (one line, kept in the log): ")
+        except EOFError:
+            reason = ""
+        if not reason.strip():
+            print("error: a reason is needed. Nothing was changed.", file=sys.stderr)
+            return 1
     who = "you in this project" if scope == "local" else "everyone on this project"
     span = "with no expiry" if duration is None else f"for {options.get('--for') or '24h'}"
     effect = ("its refusals become warnings" if chosen == "warn"
@@ -724,18 +789,19 @@ def _mode_down(root, chosen, scope, options) -> int:
     except (OSError, store.StoreError) as exc:
         print(f"warning: could not record what is installed now ({exc}); the hooks will try "
               "again.", file=sys.stderr)
-    pg_mode.set_mode(root, chosen, scope, options["--reason"], duration)
+    pg_mode.set_mode(root, chosen, scope, reason, duration)
     print(pg_mode.describe(pg_mode.effective(root)))
     if scope == "project":
         print("Commit .claude/package-guard/mode.json so the team sees the change in review.")
-    back = "enforce --project" if scope == "project" else "enforce"
-    print("Turn it back on with:\n  " + store.human_command(root, "mode", back))
+    print("Turn it back on with:\n  "
+          + store.human_command(root, "on", "--team" if scope == "project" else ""))
     return 0
 
 
 def _mode(root, args) -> int:
-    """`mode` shows every layer; `mode enforce` clears one; `mode warn|off`
-    sets one, for a person at a terminal only."""
+    """`mode` (or `status`) shows every layer; `mode enforce` (or `on`) clears
+    one; `mode warn|off` (or `warn`, `off`) sets one, for a person at a terminal
+    only. `main` has already turned the short names into these arguments."""
     try:
         chosen, options = _parse_mode(args)
     except ValueError as exc:
@@ -747,6 +813,44 @@ def _mode(root, args) -> int:
     if chosen == "enforce":
         return _mode_enforce(root, scope)
     return _mode_down(root, chosen, scope, options)
+
+
+def _env(root, args) -> int:
+    """`env` shows the bench's environment; `env test` declares it test; `env dev`
+    declares it dev, for a person at a terminal only."""
+    if len(args) > 1 or (args and args[0] not in pg_environment.ENVIRONMENTS):
+        print(f"error: env takes dev, test or nothing. Nothing was changed.\n{USAGE}", file=sys.stderr)
+        return 1
+    if not args:
+        print(pg_environment.describe(pg_environment.effective(root)))
+        print("\nChange it (in your own terminal, not through Claude):")
+        print("  " + store.human_command(root, "env", "dev") + "    a bench that is yours alone, "
+              "such as an sbx VM: Claude runs bench commands, except the destructive ones")
+        print("  " + store.human_command(root, "env", "test") + "   a bench others share: Claude "
+              "runs no bench command")
+        print("Saved in .claude/package-guard/" + pg_environment.LOCAL_FILE + ", which stays on "
+              "this machine (never committed) and does not expire. `env` here has nothing to do "
+              "with the bench's env/ folder.")
+        return 0
+    if args[0] == "test":
+        print(pg_environment.describe(pg_environment.set_environment(root, "test")))
+        return 0
+    tracked = pg_environment.not_ignored(root)
+    if tracked:
+        print(f"error: {tracked} is not in this project's .gitignore, so a `dev` could be committed "
+              "and carried to a bench others share. Add this line to .gitignore (or run Package "
+              f"Guard's setup again), then run this again:\n  {tracked}\nNothing was changed.",
+              file=sys.stderr)
+        return 1
+    if not _confirm_human("dev", (
+            "Declaring this bench dev lets Claude run bench and frappe commands here without "
+            "asking (migrate, restart, build, console, ...), except the destructive ones. Do it "
+            "only when this bench, its sites and its database are yours alone, such as in an sbx "
+            "VM, and never on a bench other developers share. It lasts until you run `env test`.")):
+        return 1
+    print(pg_environment.describe(pg_environment.set_environment(root, "dev")))
+    print("Declare it test again with:\n  " + store.human_command(root, "env", "test"))
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -804,7 +908,7 @@ def _take_option(args, name, many=False):
 def _baseline_usage():
     return ("usage: cli.py baseline plan --app apps/<x> [--base <id>]... [--python-version 3.10] | "
             "plan <https://github.com/owner/repo> <ref> | show <id> | list | export <id> | import <file> | "
-            "approve <id> | revoke <id>")
+            "approve <id> | revoke <id> | trust [on|off]")
 
 
 def _baseline(root, args) -> int:
@@ -829,6 +933,8 @@ def _baseline(root, args) -> int:
             return _baseline_approve(root, rest)
         if verb == "revoke" and len(rest) == 1:
             return _baseline_revoke(root, rest[0])
+        if verb == "trust" and rest in ([], ["on"], ["off"]):
+            return _baseline_trust(root, rest)
     except ValueError as exc:
         print(f"error: {exc}\n{_baseline_usage()}", file=sys.stderr)
         return 2
@@ -839,12 +945,18 @@ def _baseline(root, args) -> int:
     return 2
 
 
-def _print_plan(root, result) -> None:
+def _print_plan(root, result, trusted=None) -> None:
     doc = result["document"]
     owners = baseline.load_owners(root)[0]
     print(baseline.prompt_text(doc, owners))
     for note in result["notes"]:
         print(f"NOTE: {note}")
+    if trusted is not None:
+        print(f"\nApproved {doc['id']} ({doc['app']['name']} {doc['app']['commit'][:12]}) by owner trust: "
+              f"Frappe's own releases are trusted in this project, builds included. A person turns this off "
+              f"with {store.human_command(root, 'baseline', 'trust off')}. Tell the user, in one line, that "
+              f"{doc['app']['name']} {doc['app']['commit'][:12]} was approved this way.")
+        return
     print(f"\nProposal {doc['id']} written. A person approves it with:\n  "
           + store.cli_command(root, "baseline", f"approve {doc['id']}"))
     if baseline.all_builds(doc):
@@ -862,7 +974,13 @@ def _baseline_plan(root, args) -> int:
     if unknown:
         raise ValueError(f"unknown option {unknown[0]!r}")
     if apps and not args:
-        kwargs = {"app_dir": apps[0]}
+        app_dir = apps[0]
+        if not os.path.isabs(app_dir) and not Path(app_dir).is_dir():
+            # The guard prints `--app apps/<x>`, from the bench root; Claude's shell may have moved into an app.
+            bench = bench_config.bench_root(os.getcwd())
+            if bench is not None and (Path(bench) / app_dir).is_dir():
+                app_dir = str(Path(bench) / app_dir)
+        kwargs = {"app_dir": app_dir}
     elif not apps and len(args) == 2:
         kwargs = {"url": args[0], "ref": args[1]}
     else:
@@ -874,8 +992,81 @@ def _baseline_plan(root, args) -> int:
     except baseline_plan.PlanError as exc:
         print(f"error: no proposal was written. {exc}", file=sys.stderr)
         return 1
-    baseline.save_proposal(root, result["document"])
+    doc = result["document"]
+    if doc["id"] in baseline.list_ids(root) and not doc["evidence"]["osv"]["malware"]:
+        # The same plan is approved already (a step named twice, or a return to releases planned before):
+        # nobody is asked again. It covers the app again if a later approval had replaced it.
+        approved = baseline.load(root, doc["id"])
+        replaced = baseline.supersede(root, approved)
+        baseline.record_audit(root, doc["id"], doc["evidence"]["osv"]["entries_checked"],
+                              doc["evidence"]["osv"]["advisory_count"], [])
+        print(f"{doc['id']} ({doc['app']['name']} {doc['app']['commit'][:12]}) is this plan, and it is approved "
+              "already: nothing to approve.")
+        _print_replaced(replaced)
+        _print_replan(root, result)
+        return 0
+    baseline.save_proposal(root, doc)
+    why = baseline.owner_trust_problem(root, doc, result.get("refs", []), app_dir=kwargs.get("app_dir"),
+                                         frappe_app=result.get("frappe_app", False))
+    if why is None:
+        approved = baseline.approve_document(doc, by=baseline.OWNER_TRUST_BY)
+        baseline.write_approved(root, approved)
+        replaced = baseline.supersede(root, approved)
+        baseline.record_audit(root, doc["id"], doc["evidence"]["osv"]["entries_checked"],
+                              doc["evidence"]["osv"]["advisory_count"], [])
+        _print_plan(root, result, trusted=True)
+        _print_replaced(replaced)
+        _print_replan(root, result)
+        return 0
     _print_plan(root, result)
+    if baseline.repo_parts(doc["app"]["git_url"])[0] == baseline.TRUSTED_APP_OWNER:
+        print(f"Not approved by owner trust: {why}.")
+    _print_replan(root, result)
+    return 0
+
+
+def _print_replaced(replaced) -> None:
+    if replaced:
+        print(f"It replaces {', '.join(replaced)}, the earlier plan{'s' if len(replaced) > 1 else ''} of the same app "
+              "folder: still approved, so what it installed stays accounted for, but no longer what covers the app.")
+
+
+def _print_replan(root, result) -> None:
+    """The apps whose approved baselines this plan disagrees with: the next commands, in order."""
+    for item in result.get("replan") or []:
+        sample = "; ".join(f"{n} {theirs} there, {mine} here" for n, mine, theirs in item["clash"][:3])
+        print(f"\nNext: apps/{item['app']}'s approved baseline {item['id']} was resolved with other releases of this "
+              f"bench's apps ({sample}{', ...' if len(item['clash']) > 3 else ''}). Plan it again, then run the "
+              f"bench command again: `{store.cli_command(root, 'baseline', 'plan --app apps/' + item['app']).rstrip()}`")
+
+
+def _baseline_trust(root, args) -> int:
+    """`baseline trust [on|off]`. `off` only adds checks, so Claude may run it;
+    `on` is a person's, typed in their own terminal."""
+    on = baseline.owner_trust_on(root)
+    if not args:
+        print(f"Owner trust is {'on' if on else 'off'}: a baseline of a {baseline.TRUSTED_APP_OWNER!r} app in "
+              f"the bench, at a tag or release branch, is {'approved by its plan' if on else 'approved by a person'}.")
+        return 0
+    want = args[0] == "on"
+    if want == on:
+        print(f"Nothing to do: owner trust is already {args[0]}.")
+        return 0
+    if want and not _confirm_human("on", (
+            f"\nYou are turning owner trust ON. Package Guard will approve, without asking, the baseline of "
+            f"every {baseline.TRUSTED_APP_OWNER!r} app in the bench at a tag or release branch, including the "
+            "packages it builds from source. Malware still blocks.")):
+        return 1
+    baseline.save_owner_trust(root, want)
+    print(f"Owner trust is {args[0]}.")
+    if not want:
+        trusted = [d for d in baseline.load_approved(root)[0]
+                   if d["approval"]["approved_by"] == baseline.OWNER_TRUST_BY]
+        if trusted:
+            print("Baselines owner trust approved stay approved until a person revokes them:")
+            for doc in trusted:
+                print(f"  {doc['id']}  {doc['app']['name']} {doc['app']['commit'][:12]}  "
+                      f"{store.cli_command(root, 'baseline', 'revoke ' + doc['id']).rstrip()}")
     return 0
 
 
@@ -890,6 +1081,7 @@ def _baseline_show(root, bid) -> int:
 
 def _baseline_list(root) -> int:
     rows = 0
+    superseded = baseline.load_superseded(root) or {}
     for proposal in (False, True):
         for bid in baseline.list_ids(root, proposals=proposal):
             try:
@@ -899,7 +1091,11 @@ def _baseline_list(root) -> int:
                 rows += 1
                 continue
             app = doc["app"]
-            state = "approved" if not proposal else ("proposal" if doc.get("approvable", True) else "proposal (malware: unapprovable)")
+            state = (("approved (owner trust)" if doc["approval"]["approved_by"] == baseline.OWNER_TRUST_BY
+                      else "approved") if not proposal
+                     else ("proposal" if doc.get("approvable", True) else "proposal (malware: unapprovable)"))
+            if not proposal and bid in superseded:
+                state += f", superseded by {superseded[bid]}"
             print(f"{bid}  {state:<9}  {app['name']} {app['commit'][:12]}  {app['git_url']}")
             rows += 1
     if not rows:
@@ -991,9 +1187,12 @@ def _baseline_approve(root, args) -> int:
         return 1
     approved = baseline.approve_document(doc)
     baseline.write_approved(root, approved)
+    replaced = baseline.supersede(root, approved)
     baseline.clear_latch(root, doc["id"])  # a person's approval, after a clean re-query, ends an earlier revocation
+    baseline.clear_revoked(root, doc["id"], doc)
     baseline.record_audit(root, doc["id"], checked, advisories, [])
     print(f"Approved {doc['id']} ({doc['app']['name']} {doc['app']['commit'][:12]}).")
+    _print_replaced(replaced)
     return 0
 
 
@@ -1144,7 +1343,7 @@ def _bench_config(root, args) -> int:
     return 0
 
 
-def main(argv) -> int:
+def _run(argv) -> int:
     try:
         argv, explicit = _explicit_root(argv)
     except store.StoreError as exc:
@@ -1154,19 +1353,34 @@ def main(argv) -> int:
     if argv and argv[0] == "mode":
         try:
             return _mode(project(), argv[1:])
+        except store.StoreError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+    if argv and argv[0] in pg_mode.FRIENDLY_VERBS:
+        if argv[0] == "status" and argv[1:]:
+            print("error: status takes no options. Nothing was changed.", file=sys.stderr)
+            return 1
+        try:
+            return _mode(project(), pg_mode.friendly_to_mode(argv[0], argv[1:]))
+        except store.StoreError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+    if argv and argv[0] == "env":
+        try:
+            return _env(project(), argv[1:])
         except (store.StoreError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
     if argv and argv[0] == "bench-config":
         try:
             return _bench_config(project(), argv[1:])
-        except (store.StoreError, baseline.BaselineError, OSError) as exc:
+        except (store.StoreError, baseline.BaselineError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
     if argv and argv[0] in ("baseline", "git-owners"):
         try:
             return (_baseline if argv[0] == "baseline" else _git_owners)(project(), argv[1:])
-        except (store.StoreError, baseline.BaselineError, OSError) as exc:
+        except (store.StoreError, baseline.BaselineError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
     if argv and argv[0] in _NO_ARGUMENT_COMMANDS:
@@ -1196,6 +1410,33 @@ def main(argv) -> int:
         return _decline(root, reports)
     except store.StoreError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _os_error_line(argv, exc: OSError) -> str:
+    """One plain line for an OSError out of any verb: the path, the likely cause and, for the
+    person to type as `! <command>`, the command again. A permission error is
+    almost always the command running inside Claude Code's sandbox."""
+    where = exc.filename if exc.filename is not None else "a file or folder"
+    why = exc.strerror or str(exc)
+    cause = (" The command most likely ran inside Claude Code's sandbox, which may not write there."
+             if isinstance(exc, PermissionError) else "")
+    try:
+        rest, explicit = _explicit_root(list(argv))
+        root = explicit if explicit is not None else store.project_root(__file__)
+        command = store.cli_command(root, rest[0], shlex.join(rest[1:])).rstrip()
+    except (store.StoreError, IndexError, OSError):
+        command = "uv run --no-project --no-config --no-python-downloads " + " ".join(
+            [store.CLI_SUFFIX] + [shlex.quote(a) for a in argv])
+    return (f"error: could not use {where}: {why}.{cause} "
+            f"Run it in your own terminal: ! {command}")
+
+
+def main(argv) -> int:
+    try:
+        return _run(argv)
+    except OSError as exc:
+        print(_os_error_line(argv, exc), file=sys.stderr)
         return 1
 
 

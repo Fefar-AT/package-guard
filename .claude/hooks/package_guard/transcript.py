@@ -105,6 +105,38 @@ def session_started(transcript_path):
     return None
 
 
+# A command that runs a segment in the background: `&` that is not `&&`, `>&`, `&>`, `|&`
+# or `<&`, or one of these words. A quoted `&` counts too, which errs towards a finding.
+_BACKGROUND_COMMAND = re.compile(
+    r"(?<![&>|<])&(?![&>])|\b(?:nohup|setsid|disown)\b")
+
+
+def runs_in_background(command) -> bool:
+    return isinstance(command, str) and bool(_BACKGROUND_COMMAND.search(command))
+
+
+def background_started(transcript_path) -> bool:
+    """True when this session has started a background command: a Bash tool use with
+    `run_in_background: true`, or one whose text backgrounds a segment.
+    An unreadable transcript is False; the caller's other conditions still hold."""
+    lines = read_lines(transcript_path)
+    for raw in lines or ():
+        if '"Bash"' not in raw:
+            continue
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            continue
+        for block in walk(record):
+            if block.get("type") != "tool_use" or block.get("name") != "Bash":
+                continue
+            given = block.get("input")
+            if isinstance(given, dict) and (
+                    given.get("run_in_background") is True or runs_in_background(given.get("command"))):
+                return True
+    return False
+
+
 def final_text(transcript_path) -> str | None:
     """The assistant text written after the last user record, or None.
 
@@ -142,32 +174,179 @@ _REJECTED = "User rejected tool use"
 _SENTENCE_END = re.compile(r"[.!?](?=\s|$)|\n")
 
 
-def names_package(text: str, label: str) -> bool:
+_TOKEN_BEFORE = r"(?<![A-Za-z0-9._/@-])"
+_TOKEN_AFTER = r"(?![A-Za-z0-9_]|[.+-][A-Za-z0-9])"
+
+
+def _forms(label: str, review_id: str | None) -> list:
+    """The spellings of `label` (`name@version`) people write, as regexes:
+    `name@version`, `name version`, `name v<version>`, and the review id."""
+    forms = [re.escape(label)]
+    cut = label.rfind("@")
+    if cut > 0:
+        name, version = re.escape(label[:cut]), re.escape(label[cut + 1:])
+        forms += [name + r"[ \t]+" + version, name + r"[ \t]+v" + version]
+    if review_id:
+        forms.append(re.escape(review_id))
+    return forms
+
+
+def names_package(text: str, label: str, review_id: str | None = None) -> bool:
     """True when `text` names `label` (`name@version`) as a whole token.
 
-    A bare substring would let `foo@1.2` match inside `foo@1.2.3`,
+    The accepted forms are `name@version`, `name version`, `name v<version>` and
+    the review id. A bare substring would let `foo@1.2` match inside `foo@1.2.3`,
     `chalk@5.6.2` inside `chalk@5.6.20` or `xchalk@5.6.2`, and an unscoped name
     inside a scoped one. An `ecosystem:` prefix, quotes, backticks and sentence
     punctuation still delimit it.
     """
-    pattern = (r"(?<![A-Za-z0-9._/@-])" + re.escape(label)
-               + r"(?![A-Za-z0-9_]|[.+-][A-Za-z0-9])")
+    pattern = (_TOKEN_BEFORE + "(?:" + "|".join(_forms(label, review_id)) + ")"
+               + _TOKEN_AFTER)
     return re.search(pattern, text) is not None
 
 
-def asks_about(text: str, label: str) -> bool:
-    """True when one sentence of `text` both names `label` and holds a `?`.
+# Code and links are not prose: a `?` in a fenced block, in inline code or in a URL asks nothing.
+_FENCE = re.compile(r"[ \t]*(`{3,}|~{3,})")
+_INLINE_CODE = re.compile(r"`[^`\n]*`")
+_URL = re.compile(r"(?:https?|ftp|file)://[^\s<>()]+|\bwww\.[^\s<>()]+", re.IGNORECASE)
+
+
+def _blank(match) -> str:
+    return re.sub(r"[^\n]", " ", match.group(0))
+
+
+def _prose(text: str):
+    """(names, words): two copies of `text` of its length, fenced code blocks and URLs blanked,
+    and in `words` inline code too. A `?`, a pointing word and a decision verb count only in
+    `words`; a package's name may still be written in inline code (`names`). Sentences and
+    paragraphs still end where `text` ends them: a URL's last `.` ends its sentence."""
+    lines, fence = [], None
+    for line in text.split("\n"):
+        opener = _FENCE.match(line)
+        if fence is None and opener:
+            fence = opener.group(1)
+            lines.append(" " * len(line))
+        elif fence is not None:
+            if line.lstrip().startswith(fence):
+                fence = None
+            lines.append(" " * len(line))
+        else:
+            lines.append(line)
+    names = _URL.sub(_blank, "\n".join(lines))
+    return names, _INLINE_CODE.sub(_blank, names)
+
+
+def _sentences(text: str, start: int = 0, end: int | None = None):
+    """(start, end) of each sentence of `text[start:end]`, as offsets into `text`."""
+    end = len(text) if end is None else end
+    for match in _SENTENCE_END.finditer(text, start, end):
+        yield start, match.end()
+        start = match.end()
+    if start < end:
+        yield start, end
+
+
+def _starts(pattern, view: str, raw: str) -> list:
+    """Where `pattern` matches in `view` (a blanked copy of `raw`) at a place it also matches in
+    `raw`, sorted. Blanking turns the text next to a link or code into spaces, and a token that
+    ran on into it (`left-pad@1.3.0https://…`) must not become whole there."""
+    if isinstance(pattern, str):
+        pattern = re.compile(pattern)
+    in_raw = {match.start() for match in pattern.finditer(raw)}
+    return [match.start() for match in pattern.finditer(view) if match.start() in in_raw]
+
+
+def _name_pattern(label: str, review_id: str | None) -> str:
+    return _TOKEN_BEFORE + "(?:" + "|".join(_forms(label, review_id)) + ")" + _TOKEN_AFTER
+
+
+def asks_about(text: str, label: str, review_id: str | None = None) -> bool:
+    """True when one sentence of `text` both names `label` and holds a `?` outside code and
+    links. The name is a whole token in the text as written too (`_starts`).
 
     A statement naming the package followed by an unrelated `Anything else?`
     is not a question about it.
     """
-    start = 0
-    for end in [m.end() for m in _SENTENCE_END.finditer(text)] + [len(text)]:
-        sentence = text[start:end]
-        if "?" in sentence and names_package(sentence, label):
-            return True
-        start = end
-    return False
+    names, words = _prose(text)
+    pattern = _name_pattern(label, review_id)
+    return any("?" in words[start:end] and _starts(pattern, names[start:end], text[start:end])
+               for start, end in _sentences(text))
+
+
+def _word(*alternatives) -> re.Pattern:
+    """Whole words, in any case; a word ends where a name ends (`package.json` is not `package`)."""
+    return re.compile(r"(?<![A-Za-z0-9_-])(?:" + "|".join(alternatives) + r")"
+                      r"(?![A-Za-z0-9_-]|[./][A-Za-z0-9])", re.IGNORECASE)
+
+
+# What a question about a package's review asks the user to decide: the routes the Stop block
+# names (approve, decline, the vetter's review, a finding reviewed or removed) and what an install
+# is (install, add, allow).
+_DECISION = _word("approve", "install", "allow", "review", "vet", "vetter", "decline", "reject",
+                  "add", "remove", "uninstall")
+# How a question points back at what was named before it: one package, or every package.
+_ONE = _word("it", "package")
+_ALL = _word("them", "they", "these", "those", "both", "either", "packages")
+# A blank line ends a paragraph.
+_PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
+
+
+def _last_named(view: str, raw: str, label: str, review_id: str | None) -> int | None:
+    """Where `view` last names `label` (in any form of `names_package`, whole in `raw` too), or
+    None."""
+    found = _starts(_name_pattern(label, review_id), view, raw)
+    return found[-1] if found else None
+
+
+def _bare_name(view: str, raw: str, label: str) -> bool:
+    """The sentence holds the package's name without its version (`left-pad`, not
+    `left-pad@2.0.0`)."""
+    cut = label.rfind("@")
+    return cut > 0 and bool(_starts(_TOKEN_BEFORE + re.escape(label[:cut])
+                                    + r"(?![A-Za-z0-9_@-]|[./][A-Za-z0-9])", view, raw))
+
+
+def asked_after(text: str, packages) -> set:
+    """The labels of `packages` ((`name@version`, review id) pairs) that a question asks about
+    after naming them: a sentence holding `?` and a decision verb (`_DECISION`), outside code and
+    links, that points back at a package named earlier in its paragraph or in the paragraph just
+    before it. `them`, `both`, `these` (`_ALL`) cover every package named there; `it` or `package`
+    (`_ONE`) the one named last; the bare name (`left-pad`) that package.
+
+    `left-pad@1.3.0 needs your decision. Should I approve it?` asks about it in two sentences.
+    `I'll wait on left-pad@1.3.0. Anything else?` does not, nor `Want me to open a PR for it?`:
+    nothing there is decided about the package. Text after the question, and paragraphs further
+    up, do not count."""
+    names, words = _prose(text)
+    spans, start = [], 0
+    for match in _PARAGRAPH_BREAK.finditer(text):
+        spans.append((start, match.start()))
+        start = match.end()
+    spans.append((start, len(text)))
+    covered = set()
+    for index, (para_start, para_end) in enumerate(spans):
+        reach = spans[index - 1][0] if index else para_start
+        for start, end in _sentences(text, para_start, para_end):
+            question, raw = words[start:end], text[start:end]
+            if "?" not in question or not _starts(_DECISION, question, raw):
+                continue
+            named = sorted((position, label) for label, review_id in packages
+                           for position in [_last_named(names[reach:start], text[reach:start],
+                                                        label, review_id)]
+                           if position is not None)
+            if not named:
+                continue
+            if _starts(_ALL, question, raw):
+                covered |= {label for _position, label in named}
+            elif _starts(_ONE, question, raw):
+                covered.add(named[-1][1])
+            covered |= {label for _position, label in named if _bare_name(question, raw, label)}
+    return covered
+
+
+def asks_after(text: str, label: str, review_id: str | None = None) -> bool:
+    """`asked_after` for one open package."""
+    return label in asked_after(text, [(label, review_id)])
 
 
 def answered(transcript_path, labels: dict, created: dict | None = None) -> set:
@@ -213,12 +392,12 @@ def answered(transcript_path, labels: dict, created: dict | None = None) -> set:
                     continue
                 if block.get("type") == "text" and "?" in (block.get("text") or ""):
                     open_question |= {rid for rid, label in labels.items()
-                                      if timely(rid, at) and asks_about(block["text"], label)}
+                                      if timely(rid, at) and asks_about(block["text"], label, rid)}
                 elif block.get("type") == "tool_use" and isinstance(block.get("id"), str):
                     text = json.dumps(block.get("input"))
                     if block.get("name") == "AskUserQuestion":
                         questions[block["id"]] = {rid for rid, label in labels.items()
-                                                  if timely(rid, at) and names_package(text, label)}
+                                                  if timely(rid, at) and names_package(text, label, rid)}
                     elif block.get("name") == "Bash" and " approve " in text:
                         approvals[block["id"]] = {rid for rid in labels if rid in text}
         elif record.get("type") == "user":

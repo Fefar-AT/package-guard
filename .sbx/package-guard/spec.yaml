@@ -61,7 +61,7 @@ setup:
           [ -f "$ws/.claude/hooks/package_guard/run.sh" ] ||
           sh "${HOME:-/home/agent}/.cache/package-guard/install.sh" "$ws"
     # A bench is a folder with apps/ and sites/. Only the next steps are printed here:
-    # the files that pin a bench need a baseline that a person has approved.
+    # the files that pin a bench need an approved baseline.
     - command:
         - sh
         - -c
@@ -69,7 +69,9 @@ setup:
           ws="${WORKSPACE_DIR:-}";
           if [ -d "$ws/apps" ] && [ -d "$ws/sites" ]; then
           echo "package-guard kit: this folder is a Frappe bench.";
-          echo "  Next: ask Claude to plan a baseline for each app in apps/, approve each plan,";
+          echo "  First, if this bench is yours alone, declare it dev, or Claude runs no bench command:";
+          echo "    sbx exec -it <name> sh $ws/.claude/hooks/package_guard/pg env dev";
+          echo "  Next: ask Claude to plan a baseline for each app in apps/ (the guard approves Frappe's own releases, a person the rest),";
           echo "  then ask for bench-config apply. Open Claude at the bench folder, not inside an app.";
           echo "  bench init, get-app and update are yours: sbx exec <name> -- bench ...";
           fi
@@ -131,6 +133,8 @@ agentInstructions:
     denial that starts with PACKAGE_GUARD_ is expected; never work around it.
 
     In a Frappe bench (the folder has apps/ and sites/), packages are installed by
-    `bench setup requirements`, after a baseline for each app that a person has
-    approved. `bench init`, `bench get-app` and `bench update` are the person's to
-    run, not yours: ask them.
+    `bench setup requirements`, once each app has an approved baseline: Package
+    Guard approves a release of Frappe's own apps by itself, and a person approves
+    any other app's. `bench init`, `bench get-app` and `bench update` are the person's to
+    run, not yours: ask them. You run bench commands only on a bench the person
+    declared dev (`cli.py env` shows it); on any other bench, give them the command.

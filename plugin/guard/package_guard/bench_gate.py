@@ -331,6 +331,27 @@ def _spec_name(spec) -> str:
     return bench_config._normalize(str(spec).split("@", 1)[0])
 
 
+def unlisted_git_builds(docs, env) -> list:
+    """[(baseline, git entry)] for each git source an approved baseline lists that its `needs_build` does not
+    (it was planned before every git source counted as a build) and that is not installed in `env` at that
+    commit: the install has to build it, and the build exemption does not name it."""
+    installed = {}
+    for site in _site_packages(env):
+        for dist in site.glob("*.dist-info"):
+            source = git_install(dist)
+            if source:
+                installed[bench_config._normalize(re.sub(r"-[0-9][^-]*$", "", dist.name[:-len(".dist-info")]))] = source
+    found = []
+    for doc in docs:
+        listed = {(bench_config._normalize(e["name"]), e["commit"]) for e in doc["python"]["needs_build"] if "commit" in e}
+        for item in doc["python"]["git"]:
+            name = bench_config._normalize(item["name"])
+            if (name, item["commit"]) in listed or installed.get(name) == (item["owner"], item["repo"], item["commit"]):
+                continue
+            found.append((doc, item))
+    return found
+
+
 def allowed_build_names(docs) -> tuple:
     return tuple(sorted({_spec_name(spec) for doc in docs
                          for spec in ((doc.get("approval") or {}).get("allowed_builds") or [])}))
@@ -434,14 +455,56 @@ def env_unreadable(env) -> list:
     return problems
 
 
-def approved_identities(root) -> tuple:
-    """({(name, version)} the approved baselines and the recorded toolchain list, [reasons])."""
+#: The env's own installer tools: the venv puts them there, whatever a baseline pins for building.
+_ENV_TOOLS = frozenset({"pip", "setuptools", "wheel"})
+_MALWARE_ENTRY = re.compile(r"pypi:(?P<name>[^@\s]+)@(?P<version>\S+)\s")
+
+
+_GITHUB_REPO = re.compile(r"(?:git\+)?https://github\.com/(?P<owner>[A-Za-z0-9-]+)/(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?\Z")
+
+
+def git_install(dist) -> tuple | None:
+    """(owner, repo, commit) of a distribution pip or uv installed from a GitHub repository at a commit
+    (`direct_url.json`: `vcs_info.vcs` git with a full `commit_id`), else None."""
+    try:
+        direct = json.loads((Path(dist) / "direct_url.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    vcs = direct.get("vcs_info") if isinstance(direct, dict) else None
+    match = _GITHUB_REPO.match(str(direct.get("url") or "")) if isinstance(vcs, dict) else None
+    commit = vcs.get("commit_id") if isinstance(vcs, dict) else None
+    if not match or vcs.get("vcs") != "git" or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return None
+    return match.group("owner"), match.group("repo"), commit
+
+
+def approvals(root) -> tuple:
+    """({(name, version)} that an approved baseline or the recorded toolchain lists, {names} an approval
+    names a release of for the env, [reasons]), from one read of the approved baselines.
+
+    Every approval counts, a superseded one too: what it installed stays accounted for. A release an
+    OSV malware record names (the audit's, or the latch's) does not, whichever baseline lists it. The
+    names are a run or dev pin of an approved baseline, a vetted PyPI package and the toolchain, the
+    env's installer tools aside."""
     import baseline
+    import store
     docs, problems = baseline.load_approved(root)
-    identities = set()
+    identities, names = set(), set()
     for doc in docs:
         identities.update((name, version) for eco, name, version in baseline.covered_identities(doc)
                           if eco == "pypi")
+        names |= {baseline.normalize_py(p["name"]) for p in doc["python"]["pins"] if p["section"] != "build"}
+        # A git source is approved as (name, repository, commit): its installed version is whatever the
+        # commit says, so it is matched by where it came from (`git_install`), never by a version.
+        identities.update(("git", baseline.normalize_py(g["name"]), g["owner"], g["repo"], g["commit"])
+                          for g in doc["python"]["git"])
+    records = [entry for ids in (baseline._load_latch(root) or {}).values() for entry in ids]
+    records += [entry for checked in baseline._load_audit_cache(root)["checked"].values() if isinstance(checked, dict)
+                for entry in checked.get("malware") or []]
+    for entry in records:
+        match = _MALWARE_ENTRY.match(str(entry))
+        if match:
+            identities.discard((baseline.normalize_py(match.group("name")), match.group("version")))
     try:
         options = bench_config.read_options(root)
     except bench_config.BenchConfigError as exc:
@@ -449,21 +512,37 @@ def approved_identities(root) -> tuple:
         options = {}
     for tool in options.get("toolchain") or []:
         identities.add((bench_config._normalize(tool["name"]), tool["version"]))
-    return identities, list(problems)
+        names.add(bench_config._normalize(tool["name"]))
+    try:
+        names |= {baseline.normalize_py(n) for n in store.vetted_names(root, "pypi")}
+    except store.StoreError as exc:
+        problems = list(problems) + [str(exc)]
+    return identities, names - _ENV_TOOLS, list(problems)
+
+
+def approved_identities(root) -> tuple:
+    """({(name, version)} the approved baselines and the recorded toolchain list, [reasons])."""
+    identities, _names, problems = approvals(root)
+    return identities, problems
 
 
 def env_residue(root, bench, installed, is_vetted) -> list:
     """The packages of `installed` (the env's distributions) that nothing covers: not an identity
     an approved baseline or the recorded toolchain lists, not vetted, not required (transitively,
     by METADATA, without extras) by one that is, and not an editable install of an app of the bench
-    (`bench_config.bench_apps`). This is what turns "constrained" into "checked"."""
-    identities, _problems = approved_identities(root)
+    (`bench_config.bench_apps`). This is what turns "constrained" into "checked".
+
+    Being required covers only a name no approval names a release of (`approvals`): another release
+    of a pinned name is not what was approved, whoever requires the name, and nothing is reached
+    through it."""
+    identities, pinned, _problems = approvals(root)
     env = Path(bench) / "env"
     apps = {os.path.realpath(app) for app in bench_config.bench_apps(bench)}
     editable = {name for name, where in editable_installs(env).items()
                 if os.path.realpath(where) in apps}
     seeds = [p for p in installed
-             if (p.name, p.version) in identities or p.name in editable or is_vetted(p)]
+             if (p.name, p.version) in identities or p.name in editable or is_vetted(p)
+             or ("git", p.name, *(git_install(p.path) or ("", "", ""))) in identities]
     left = [p for p in installed if p not in seeds]
     if not left:
         return []
@@ -475,13 +554,152 @@ def env_residue(root, bench, installed, is_vetted) -> list:
         for name in _requires(dist):
             if name not in reach:
                 reach.add(name)
-                frontier.extend(Path(p.path) for p in installed if p.name == name)
-    return [p for p in left if p.name not in reach]
+                frontier.extend(Path(p.path) for p in installed
+                                if p.name == name and (p in seeds or name not in pinned))
+    return [p for p in left if p.name not in reach or p.name in pinned]
 
 
 def _under(path, base) -> bool:
     path, base = os.path.realpath(path), os.path.realpath(base)
     return path == base or path.startswith(base + os.sep)
+
+
+def _closure(env, roots) -> set:
+    """The normalised names the distributions named `roots` require in `env`, transitively, by METADATA."""
+    import inventory
+    by_name = {}
+    for package in inventory.dist_info_packages(env):
+        by_name.setdefault(package.name, []).append(Path(package.path))
+    found, frontier = set(), [path for name in roots for path in by_name.get(name, [])]
+    while frontier:
+        for name in _requires(frontier.pop()):
+            if name not in found:
+                found.add(name)
+                frontier.extend(by_name.get(name, []))
+    return found
+
+
+def finding_notes(root, findings) -> list:
+    """Lines that come before the per-package routes for the findings in a bench's env, naming what
+    decides them: the packages an upstream app needs while no approved baseline covers it (the decision
+    is about the app), another release of a package an approval pins, and a package the bench takes from
+    git that came from another repository, commit or an index (the bench's own install puts the approved
+    one back). [] when none applies."""
+    import baseline
+    import store
+    benches = {}
+    for finding in findings:
+        for path in finding.get("paths") or []:
+            bench = bench_config.bench_root(Path(path))
+            if bench is not None and _under(path, Path(bench) / "env"):
+                benches.setdefault(Path(bench), []).append(finding)
+                break
+    if not benches:
+        return []
+    try:
+        owners = baseline.load_owners(root)[0]
+    except baseline.BaselineError:
+        owners = ()
+    revoked = baseline.load_revoked(root) or set()
+    approved = {}
+    for doc in baseline.load_approved(root)[0]:
+        for pin in doc["python"]["pins"]:
+            if pin["section"] != "build":
+                approved.setdefault(baseline.normalize_py(pin["name"]), set()).add(pin["version"])
+    for name, version in ((baseline.normalize_py(e["name"]), e["version"])
+                          for e in store.load_vetted(root)["packages"] if e.get("ecosystem") == "pypi"
+                          and store.approval_problem(root, e) is None):
+        approved.setdefault(name, set()).add(version)
+    lines = []
+    for bench, found in benches.items():
+        env = bench / "env"
+        editable = {os.path.realpath(where): name for name, where in editable_installs(env).items()}
+        explained = set()
+        for app in bench_config.bench_apps(bench):
+            if baseline.app_origin_owner(app) not in owners or baseline.find_match(root, app, malware_only=True)[0]:
+                continue
+            needs = _closure(env, [editable.get(os.path.realpath(app), dist_name(app))])
+            mine = [f for f in found if bench_config._normalize(f["name"]) in needs and id(f) not in explained]
+            if not mine:
+                continue
+            explained |= {id(f) for f in mine}
+            gone = []
+            for bid in sorted(revoked & set(baseline.list_ids(root, proposals=True))):
+                try:
+                    if baseline.load(root, bid, proposal=True)["app"]["dir_name"] == app.name:
+                        gone.append(bid)
+                except baseline.BaselineError:
+                    continue
+            why = (f" (a person revoked {', '.join(gone)})" if gone else "")
+            lines.append(
+                f"FIRST: {len(mine)} of these ({', '.join(sorted(f['name'] for f in mine)[:8])}"
+                f"{', ...' if len(mine) > 8 else ''}) are what apps/{app.name} needs, an upstream app of the bench "
+                f"at {bench} that no approved baseline covers now{why}. The decision is about the app, not each "
+                f"package: run `{store.cli_command(root, 'baseline', f'plan --app apps/{app.name}').rstrip()}`. Owner "
+                "trust approves a release of a Frappe app by itself; a plan a person revoked, or of another owner, "
+                "prints the command a person approves it with. Do not review or remove these one by one: they "
+                "close when a baseline covers them.")
+        # What the bench's own install puts back: the releases the constraint file `apply` wrote pins.
+        restored = _constraint_pins(root)
+        git_pins = _git_pins(root)
+        drift = [f for f in found if id(f) not in explained and bench_config._normalize(f["name"]) in approved
+                 and bench_config._normalize(f["name"]) not in git_pins
+                 and f["version"] not in approved[bench_config._normalize(f["name"])]]
+        for finding in drift:
+            name = bench_config._normalize(finding["name"])
+            if name in restored:
+                lines.append(
+                    f"{finding['name']} {finding['version']} is another release of a package the bench's approved "
+                    f"baselines pin ({restored[name]}). It is not reviewed: remove it (route (b) below), and the "
+                    f"bench's next install puts {restored[name]} back.")
+            else:
+                versions = ", ".join(sorted(approved[name]))
+                lines.append(
+                    f"{finding['name']} {finding['version']} is another release of a package this project approved "
+                    f"at {versions}, which the bench does not pin now: remove it (route (b) below) if nothing needs "
+                    "it, or review this release (route (a)).")
+        # A package the bench takes from git, installed from another repository or commit, or from an index.
+        for finding in found:
+            name = bench_config._normalize(finding["name"])
+            if id(finding) in explained or name not in git_pins:
+                continue
+            want = ", ".join(sorted(git_pins[name]))
+            source = next((git_install(path) for path in finding.get("paths") or [] if path.endswith(".dist-info")),
+                          None)
+            came = f"{source[0]}/{source[1]}@{source[2][:12]}" if source else "an index, not git"
+            lines.append(
+                f"{finding['name']} {finding['version']} came from {came}, not from the git source the bench's "
+                f"approved baselines pin ({want}). It is not reviewed: remove it (route (b) below), and the "
+                f"bench's next install puts {want} back.")
+    return lines
+
+
+def _git_pins(root) -> dict:
+    """{name: {"owner/repo@commit12"}} of the git sources the active approved baselines list: what the bench's
+    own install puts in env/ for that name."""
+    import baseline
+    found = {}
+    for doc in baseline.load_approved(root, active_only=True)[0]:
+        for item in doc["python"]["git"]:
+            found.setdefault(bench_config._normalize(item["name"]), set()).add(
+                f"{item['owner']}/{item['repo']}@{item['commit'][:12]}")
+    return found
+
+
+def _constraint_pins(root) -> dict:
+    """{name: version} of the exact pins in the runtime constraint file the guard wrote for the bench."""
+    runtime, _build = bench_config._guard_files(root)
+    try:
+        text = runtime.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    found = {}
+    for line in text.splitlines():
+        spec = line.split("#", 1)[0].strip()
+        name, sep, version = spec.partition("==")
+        if sep and ";" not in version and version.strip():
+            found[bench_config._normalize(name.strip())] = version.strip()
+    return found
 
 
 # -- problems the post-hook found, and what the last allowed command used ----------------------------------

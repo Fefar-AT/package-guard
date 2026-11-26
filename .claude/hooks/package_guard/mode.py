@@ -29,6 +29,10 @@ Only the guard CLI writes these files (`cli.py mode`), and the hook lets Claude
 run only `mode` and `mode enforce`; `warn` and `off` are the human's, typed
 in their own terminal behind a confirmation the CLI reads from a TTY.
 
+People type the short names instead -- `pg status`, `pg on`, `pg warn`, `pg off`
+-- which are only spellings of `mode`: `friendly_to_mode` turns them into the
+`mode` arguments before anything decides or acts, so there is one rule set.
+
 Standard library only.
 """
 from __future__ import annotations
@@ -74,6 +78,10 @@ POLICY_PATHS = {
 # The banner is shown once per session per project; the record is bounded.
 _MAX_SEEN = 64
 _DURATION = re.compile(r"(\d+)([mhd])\Z")
+
+# The short verbs a person types for `mode`: `status` shows it, `on` is
+# `mode enforce`, and `warn` / `off` are the same as in `mode`.
+FRIENDLY_VERBS = ("status", "on", "warn", "off")
 
 
 class Mode(NamedTuple):
@@ -136,6 +144,46 @@ def parse_duration(text: str) -> timedelta:
     if span > MAX_DURATION:
         raise ValueError(f"{text!r} is longer than a year; use --permanent")
     return span
+
+
+def friendly_to_mode(verb: str, tail) -> list[str]:
+    """The `mode` arguments a friendly verb and its tokens stand for.
+
+    Only a translation: whether the result is valid stays with the CLI's own
+    parser, and whether Claude may run it with the hook's list of forms. The two
+    read the same tokens, so the short names can never be allowed where the long
+    ones are not.
+
+    `status` takes nothing; given anything it becomes `status ...`, which no
+    parser accepts, so it can never be read as the plain show form. `warn` and
+    `off` also read a bare `forever` (--permanent) and a bare token shaped like a
+    duration, `8h` or `366d` (--for ...), so that `parse_duration` can give its own
+    reason when the length is not allowed; `on` does not, and the parser then
+    refuses them. `--team` is
+    `--project`. The value after `--reason` or `--for` is copied as written: a
+    reason of `forever` is a reason.
+    """
+    tail = list(tail)
+    if verb == "status":
+        return ["status", *tail] if tail else []
+    down = verb in ("warn", "off")
+    out, i = [], 0
+    while i < len(tail):
+        token = tail[i]
+        if token in ("--reason", "--for"):
+            out.extend(tail[i:i + 2])
+            i += 2
+            continue
+        i += 1
+        if token == "--team":
+            out.append("--project")
+        elif down and token == "forever":
+            out.append("--permanent")
+        elif down and _DURATION.match(token):
+            out.extend(["--for", token])
+        else:
+            out.append(token)
+    return ["enforce" if verb == "on" else verb, *out]
 
 
 def _read(path: Path):
@@ -310,7 +358,7 @@ def append_log(root, entry: dict, now=None) -> None:
     try:
         path = log_path(root)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
     except OSError:
         pass

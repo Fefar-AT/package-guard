@@ -27,7 +27,9 @@ Standard library only.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -118,6 +120,9 @@ class Result(NamedTuple):
     # caller that already paid for the scan can answer "is this identity
     # installed" without walking the tree again.
     installed: tuple = ()
+    # Machine-global entries this run absorbed without a finding because nothing in this
+    # project could have written them: reported to the human only.
+    notices: tuple = ()
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +324,54 @@ def scope_packages(scope: Scope, root=None, current=()) -> list:
         for environment in environments(scope.directory, root, current):
             installed.extend(inventory.dist_info_packages(environment))
     return [package for package in installed if package.name in wanted]
+
+
+def present(root, scopes, identities, project_root=None) -> set:
+    """The (ecosystem, name, version) triples of `identities` that are installed where the project
+    installs, whatever a manifest declares: a bench's env, the Python environments of each Python
+    scope and of the project root, and each npm scope's top-level node_modules.
+
+    `Result.installed` cannot answer this: a bench's env there is only what nothing covers, so an
+    approved package never shows, and every other scope is cut to its manifest's direct names, so a
+    package installed without being declared (`uv pip install`, `npm install --no-save`) never shows
+    either. Only the names asked about are looked for, so nothing is read while none is asked."""
+    wanted = [tuple(i) for i in identities]
+    python = {(pg_manifest.normalize_py(n), v): (e, n, v) for e, n, v in wanted if e == "pypi"}
+    npm = [(e, n, v) for e, n, v in wanted if e == "npm"]
+    found = set()
+    if python:
+        candidates = []
+        for scope in scopes:
+            if scope.kind == "bench-env":
+                candidates.append(Path(scope.manifest))
+            elif scope.kind in ("uv-project", "requirements"):
+                candidates += environments(scope.directory, root)
+        if project_root is not None:
+            candidates += environments(project_root, root)
+        seen = set()
+        for candidate in candidates:
+            key = os.path.realpath(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            for package in inventory.dist_info_packages(candidate):
+                hit = python.get((package.name, package.version))
+                if hit is not None:
+                    found.add(hit)
+    for scope in scopes if npm else ():
+        if scope.kind != "npm":
+            continue
+        for identity in npm:
+            if identity in found:
+                continue
+            try:
+                data = json.loads((Path(scope.directory) / "node_modules" / identity[1] / "package.json")
+                                  .read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("version") == identity[2]:
+                found.add(identity)
+    return found
 
 
 def _pm_cache_packages(scopes, pm_roots) -> list:
@@ -611,7 +664,8 @@ def follow_mode(root, mode: str, session_id=None) -> list:
 def reconcile(root, project_root=None, detected_by: str = "PostToolUse",
               session_id=None, command=None, npx_cache_root=None,
               uv_tools_root=None, uv_environments_root=None, now=None,
-              session_started=None, environments=None, pm_roots=None) -> Result:
+              session_started=None, environments=None, pm_roots=None,
+              may_raise_shared=True) -> Result:
     """Compare disk against the declared, vetted and already-decided sets.
 
     `session_started` (a datetime, from `transcript.session_started`) is the
@@ -622,6 +676,13 @@ def reconcile(root, project_root=None, detected_by: str = "PostToolUse",
 
     `environments` maps a directory to the Python environments the command
     being decided names; the recorded ones are read whatever it says.
+
+    `may_raise_shared` says whether a new machine-global entry may become a
+    finding at this scan: a bool, or a function called at most once, only when such an
+    entry needs the answer. When it is False the entry is absorbed and returned in
+    `Result.notices` instead. The default keeps every such entry a finding. An entry whose
+    exact identity another project's approval explains is absorbed silently
+    either way.
 
     Raises store.StoreError if guard state is unreadable; every caller decides
     its own failure policy for that, because they differ (the Stop hook fails
@@ -640,6 +701,19 @@ def reconcile(root, project_root=None, detected_by: str = "PostToolUse",
     state = store.load_disk_state(root)
     existing = open_findings(root)
     stamps = inventory.mtimes(packages)
+    store.sync_approvals_mirror(root)
+    elsewhere, shared = [], []
+
+    def approved_elsewhere(identity) -> bool:
+        if not elsewhere:
+            elsewhere.append(store.mirrored_identities(exclude_root=root))
+        return _identity_key(identity) in elsewhere[0]
+
+    def shared_finding() -> bool:
+        if not shared:
+            shared.append(bool(may_raise_shared() if callable(may_raise_shared) else may_raise_shared))
+        return shared[0]
+    noticed = []
     timestamp = now or store.utcnow()
 
     seeding = state["seeded_at"] is None
@@ -667,6 +741,12 @@ def reconcile(root, project_root=None, detected_by: str = "PostToolUse",
         if (cutoff is not None and package.source in MACHINE_GLOBAL
                 and changed.get(package) is not None and changed[package] < cutoff):
             continue  # another project's or an earlier run's, not this session's
+        if package.source in MACHINE_GLOBAL:
+            if approved_elsewhere(package.identity):
+                continue  # a human approved this exact version on this machine
+            if not shared_finding():
+                noticed.append(package)  # no command of this project could have written it
+                continue
         fresh.append(package)
 
     paths_by_identity = {}
@@ -689,6 +769,9 @@ def reconcile(root, project_root=None, detected_by: str = "PostToolUse",
             closed.append((finding, "vetted"))          # approved since
             continue
         key = _identity_key(identity)
+        if finding.get("source") in MACHINE_GLOBAL and approved_elsewhere(identity):
+            closed.append((finding, "approved-elsewhere"))  # a human approved it elsewhere
+            continue
         seen = (undeclared_paths if finding.get("undeclared") else paths_by_identity) or {}
         if key not in seen:
             closed.append((finding, "absent"))          # removed since
@@ -720,6 +803,8 @@ def reconcile(root, project_root=None, detected_by: str = "PostToolUse",
             "review_id": None,
         })
 
+    # An identity that is also a finding (the project's own copy) needs no notice.
+    notices = tuple(p for p in noticed if _identity_key(p.identity) not in known)
     findings = kept + new_findings
     findings.sort(key=lambda f: (f["ecosystem"], f["name"], f["version"]))
     # Nothing moved: skip the write rather than churn two files on every Bash
@@ -734,6 +819,7 @@ def reconcile(root, project_root=None, detected_by: str = "PostToolUse",
         seeded=seeding,
         scopes=scopes,
         installed=tuple(packages),
+        notices=notices,
     )
 
 
@@ -757,6 +843,55 @@ def record_review(root, identity: dict, review_id: str) -> bool:
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
+
+_ROOT_NAMES = {
+    inventory.NPX_CACHE: "the shared npx cache", inventory.UV_TOOL: "the shared uv tool directory",
+    inventory.UVX_ENV: "the shared uvx environment cache", inventory.PNPM_STORE: "the shared pnpm store",
+    inventory.PNPM_DLX: "the shared pnpm dlx cache", inventory.BUN_CACHE: "the shared Bun cache",
+    inventory.BUNX_CACHE: "the shared bunx cache", inventory.YARN_CACHE: "the shared Yarn cache",
+}
+
+
+def _tilde(path: str) -> str:
+    home = str(Path.home())
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def _rm_arg(path: str) -> str:
+    """A path to paste after `rm -rf`: `~` form when plain, else quoted in full."""
+    tilde = _tilde(path)
+    return tilde if re.fullmatch(r"[A-Za-z0-9_@%+=:,./~-]+", tilde) else shlex.quote(path)
+
+
+def _notice_path(package) -> str:
+    """The directory to name and to remove: for the npx cache, the hash directory that
+    holds the entry (`~/.npm/_npx/<hash>`), else the entry's own path."""
+    if package.source == inventory.NPX_CACHE:
+        parts = Path(package.path).parts
+        if "node_modules" in parts and parts.index("node_modules") > 0:
+            return str(Path(*parts[:parts.index("node_modules")]))
+    return package.path
+
+
+def render_notices(packages) -> str:
+    """The one-line human notice, one line per machine-global root, or "".
+    It is for the person at the terminal: it never goes into `additionalContext` or
+    `reason`."""
+    by_root = {}
+    for package in packages:
+        by_root.setdefault(package.source, {}).setdefault(
+            f"{package.name}@{package.version}", _notice_path(package))
+    lines = []
+    for source, entries in by_root.items():
+        many = len(entries) > 1
+        paths = list(dict.fromkeys(entries.values()))
+        lines.append(
+            f"Package Guard: {', '.join(entries)} appeared in {_ROOT_NAMES.get(source, 'a shared cache')} "
+            f"({', '.join(_tilde(p) for p in paths)}); nothing in this project put "
+            f"{'them' if many else 'it'} there, so nothing is blocked. If you don't recognise "
+            f"{'them' if many else 'it'}: rm -rf {' '.join(_rm_arg(p) for p in paths)}")
+    return "\n".join(lines)
+
 
 def _label(finding: dict) -> str:
     return f"{finding['ecosystem']}:{finding['name']}@{finding['version']}"
@@ -901,6 +1036,12 @@ def render_block(findings, root, header: str | None = None,
                 "    THE USER ALREADY DECLINED THIS EXACT VERSION. It must be removed; "
                 "it cannot be approved."
             )
+    try:
+        notes = bench_gate.finding_notes(root, findings)
+    except Exception:  # noqa: BLE001 - a note is advice; the routes below stand without it
+        notes = []
+    if notes:
+        lines += [""] + notes
     lines += [
         "",
         "Close every one of these. Two routes, and Package Guard will not choose for you:",

@@ -151,7 +151,7 @@ elif [ "${PG_NO_UV_INSTALL:-}" = "1" ]; then
     if python=$(find_python); then
         say "runner: $python (fallback; uv is the supported runner)"
     else
-        fail "no runner: needs uv on PATH or a python3.11, and PG_NO_UV_INSTALL=1 forbids installing uv."
+        fail "no runner: needs uv on PATH or a python3.11, and PG_NO_UV_INSTALL=1 forbids installing uv. Install uv, run uv python install $PY_VERSION, then run this again."
     fi
 else
     if command -v uv >/dev/null 2>&1; then
@@ -169,7 +169,7 @@ if uv_ok; then
     if uv python find --no-config --no-python-downloads "$PY_VERSION" >/dev/null 2>&1; then
         say "python: $(uv python find --no-config --no-python-downloads "$PY_VERSION")"
     elif [ "${PG_NO_UV_INSTALL:-}" = "1" ]; then
-        fail "no Python $PY_VERSION for uv to run the guard with, and PG_NO_UV_INSTALL=1 forbids installing one."
+        fail "no Python $PY_VERSION for uv to run the guard with, and PG_NO_UV_INSTALL=1 forbids installing one. Run uv python install $PY_VERSION, then run this again."
     else
         say "no Python $PY_VERSION found; installing a uv-managed CPython $PY_VERSION"
         uv python install --no-config "$PY_VERSION" >/dev/null 2>&1 \

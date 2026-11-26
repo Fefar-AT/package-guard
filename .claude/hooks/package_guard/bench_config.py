@@ -513,7 +513,6 @@ def pyproject_requirement_text(path, name) -> str | None:
 
 PYPI_INDEX = "https://pypi.org/simple"
 UV_REQUIRED_VERSION = ">=0.12.5"
-LOCAL_PIN = "local-app-not-from-index"
 RECORD_NAME = "bench-config.json"
 CONSTRAINTS_DIR = "constraints"
 RUNTIME_FILE = "runtime.txt"
@@ -701,7 +700,7 @@ def _uv_toml_text(config, runtime, build, allowed) -> str:
     # source distributions for `frappe` is disabled"). An app's build requirements
     # are fetched under the same options, so they are wheels, pinned by
     # `build-constraint-dependencies`. A local app is never installed from the index
-    # (its constraint is `LOCAL_PIN`, and a requirement naming it is refused), so
+    # (its constraint pins the version checked out in `apps/`, and a requirement naming it is refused), so
     # listing its name lets nothing else build. `bench new-app` installs the app it has just made, before
     # any `apply` could see it, so the person names it first (`apply --new-app`, which they confirm).
     # `required-version` is checked by uv before it reads anything else, so a uv older than the

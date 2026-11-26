@@ -12,6 +12,7 @@ import base64
 import configparser
 import json
 import re
+import shlex
 import sys
 import threading
 import time
@@ -2738,33 +2739,53 @@ def _retry_command(request, version: str) -> str:
         # is the one to retry. `npm install pnpm@<version>` would install the manager into
         # the project.
         return request.original_command
+    if getattr(request, "rerun", ""):
+        # A pnpm, Bun or Yarn install of the manifest alone: the same install once approved,
+        # with the manager, lock and flags it was run with.
+        return request.rerun
+    # Where the command records the package (`-D`, `--no-save`, `--group=lint`), as written:
+    # without it the retry records the package in the main dependencies instead.
+    where = "".join(f" {flag}" for flag in getattr(request, "save_flags", ()))
     if request.ecosystem == "npm":
         spec = f"{name}@{version}"
         # Retry with the manager that was run: `npm install` in a pnpm, Bun or Yarn
-        # project writes a second lock and installs a tree nobody reviewed.
-        tool = request.manager.split()[0]
-        if request.manager == "pnpm create":
+        # project writes a second lock and installs a tree nobody reviewed. A manifest
+        # dependency is named `npm` whatever installs it, and carries that manager apart.
+        manager = getattr(request, "retry_manager", "") or request.manager
+        tool = manager.split()[0]
+        if manager in ("pnpm create", "bun create"):
             return request.original_command  # names the initializer, not the package
         if tool in ("pnpm", "pnpx", "pnx"):
-            return f"pnpm dlx {spec}" if request.operation == "exec" else f"pnpm add {spec} --ignore-scripts"
+            return f"pnpm dlx {spec}" if request.operation == "exec" else f"pnpm add {spec}{where} --ignore-scripts"
         if tool in ("bun", "bunx"):
-            return f"bunx {spec}" if request.operation == "exec" else f"bun add {spec} --ignore-scripts"
+            return f"bunx {spec}" if request.operation == "exec" else f"bun add {spec}{where} --ignore-scripts"
         if tool == "yarn":
-            if request.manager == "yarn classic" and request.operation != "exec":
-                return f"yarn add {spec} --ignore-scripts"  # --mode=skip-build is Berry's
-            return f"yarn dlx {spec}" if request.operation == "exec" else f"yarn add {spec} --mode=skip-build"
-        return f"npx {spec}" if request.operation == "exec" else f"npm install {spec}"
+            if manager == "yarn classic" and request.operation != "exec":
+                return f"yarn add {spec}{where} --ignore-scripts"  # --mode=skip-build is Berry's
+            return f"yarn dlx {spec}" if request.operation == "exec" else f"yarn add {spec}{where} --mode=skip-build"
+        if request.operation == "exec":
+            return f"npx {spec}"
+        # Scripts off only when the command wrote it (`PackageRequest.ignore_scripts`).
+        return f"npm install {spec}{where}" + (" --ignore-scripts" if getattr(request, "ignore_scripts", False) else "")
     if request.operation == "tool":
-        return f"uvx {name}@{version}"
+        return f"uvx {name}@{version}"  # the parser refuses an extra here
+    # The extras as written (`uvicorn[standard]`): a retry without them installs less
+    # than was asked. Quoted for the shell, since zsh reads `[...]` as a glob; a plain
+    # `name==version` needs no quotes and gets none.
+    spec = shlex.quote(f"{name}{getattr(request, 'extras', '')}=={version}")
+    if getattr(request, "launcher", ""):
+        # The pip the command ran (`env/bin/pip install`, `bench pip install`), with the
+        # environment it chose: a bare `pip` may be missing, or another environment's.
+        return f"{request.launcher} {spec}{where}"
     if request.operation == "tool-install":
-        return f"uv tool install {name}=={version}"
+        return f"uv tool install {spec}"
     if request.manager == "uv" and request.operation == "add":
-        return f"uv add {name}=={version}"
-    if request.manager == "uv pip":
-        return f"uv pip install {name}=={version}"
+        return f"uv add {spec}{where}"
+    if request.manager in ("uv pip", "bench pip"):
+        return f"{request.manager} install {spec}{where}"
     if request.operation == "run-with":
-        return f"uv run --with {name}=={version} <script>"
-    return f"pip install {name}=={version}"
+        return f"uv run --with {spec} <script>"
+    return f"pip install {spec}{where}"
 
 
 _FROM_PROJECT = object()

@@ -34,7 +34,8 @@ What one run does, in the order the README's manual procedure lists:
      command and traps the Stop hook (Docker Sandboxes on a Windows host
      mounts that checkout straight into the Linux sandbox).
 
-It does not commit; it prints the `git add` to run. Every step is idempotent, so
+It does not commit; it prints the `git add` and `git commit` that commit exactly what it
+changed, the removals of a --plugin migration included. Every step is idempotent, so
 re-running is safe and is the upgrade path. Nothing outside <project-dir> is
 written.
 
@@ -54,7 +55,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -77,6 +81,32 @@ HOOK_MARK = ".claude/hooks/package_guard/"
 DENY_MARK = "(.claude/package-guard/**)"
 TRUST_DENY_MARK = "(~/.config/package-guard/**)"
 SEED_DENY_MARK = "(.claude/hooks/package_guard/trusted-packages.json)"
+# The tools the guard's PreToolUse and PostToolUse hooks match, in a file install
+# and in the plugin alike (release.PLUGIN_MATCHER is this constant). PowerShell is
+# listed so that hook.py sees a PowerShell command and refuses it; with `Bash`
+# alone the PowerShell tool never reaches the hook and its installs go ungated.
+GATE_MATCHER = "Bash|PowerShell"
+# What a failing guard hook does, per event, in the file install and in the plugin
+# alike (the plugin's hooks are written from this too). With `onFailure: block` a
+# PreToolUse hook that cannot start, exits other than 0 or 2, or times out blocks
+# the command, as exit 2 does. PostToolUse and Stop are left unset, so they fail
+# open on purpose: the command has already run, and a Stop hook that blocked on its
+# own failure would trap the session.
+ON_FAILURE = {"PreToolUse": "block"}
+# Claude Code honours onFailure on command hooks from this version. What an older
+# one does with the key is not documented, so the installer and --check say so.
+ON_FAILURE_SINCE = (2, 1, 295)
+_SINCE = ".".join(map(str, ON_FAILURE_SINCE))
+# The gate's settings comment, in both installs.
+GATE_COMMENT = (
+    f"This gate has onFailure: block (Claude Code {_SINCE}+): a hook that times out, "
+    "cannot start, or exits other than 0 or 2 blocks the command instead of letting it "
+    f"through. Claude Code before {_SINCE} does not honour onFailure and a timeout lets "
+    "the command through, so this ceiling is still a fail-open bound there. hook.py "
+    "bounds its own work to stay under it: _REVIEW_BATCH new reviews per run within "
+    "_REVIEW_BUDGET_SECONDS, with the arithmetic next to those constants. Change this "
+    "and those together."
+)
 
 # Installed projects only: the guard's own files are locked against
 # the file tools. The last two keep Claude from deleting these rules. They are
@@ -130,6 +160,7 @@ SANDBOX_FLAGS = {
 SANDBOX_DENY_WRITE = (
     ".claude/package-guard",
     "~/.config/package-guard",
+    "~/.local/state/package-guard",
     ".claude/hooks/package_guard",
     ".claude/agents",
     ".claude/skills",
@@ -158,10 +189,19 @@ LEGACY_SANDBOX_DOMAINS = (
 # sandbox: it is the only writer of guard state, behind its own
 # prompt. Claude Code matches these on text, so hook._clean_project_cli is the
 # real check: only the project's own cli.py, with exactly these three flags.
+# `on` is `mode enforce` under its short name (it clears the mode files, so it
+# writes guard state); `status` only reads, like a bare `mode`, and `warn` and
+# `off` are never run by Claude (the hook refuses them), so none of those is here.
 CLI_PREFIX = "uv run --no-project --no-config --no-python-downloads"
+# Each verb is listed bare and with ` *`: a trailing ` *` matches the bare command only
+# when it is the entry's only wildcard, and these entries already have one in the path,
+# so `... cli.py reconcile *` never matched the `reconcile` the guard prints.
+# `status` is listed because the guard prints it as a command to run; it only reads.
 SANDBOX_EXCLUDED = tuple(
-    f"{CLI_PREFIX} *.claude/hooks/package_guard/cli.py {verb} *"
-    for verb in ("approve", "decline", "undecline", "revoke", "reconcile", "audit", "mode")
+    f"{CLI_PREFIX} *.claude/hooks/package_guard/cli.py {verb}{tail}"
+    for verb in ("approve", "decline", "undecline", "revoke", "reconcile", "audit", "mode", "on",
+                 "status", "env")
+    for tail in ("", " *")
 )
 SANDBOX_LISTS = (
     (("excludedCommands",), SANDBOX_EXCLUDED),
@@ -177,18 +217,20 @@ GITIGNORE_LINES = (
     ".claude/package-guard/.stop-state.json",
     ".claude/package-guard/.disk-state.json",
     ".claude/package-guard/.disk-findings.json",
+    ".claude/package-guard/.inflight.json",
     ".claude/package-guard/.transitive-state.json",
     ".claude/package-guard/.environments.json",
     ".claude/package-guard/.mode.local.json",
     ".claude/package-guard/.mode-log.jsonl",
     ".claude/package-guard/.mode-seen.json",
     ".claude/package-guard/.mode-snapshot.json",
+    ".claude/package-guard/.environment.local.json",
     ".claude/hooks/package_guard/__pycache__/",
 )
 # Machine-local mode files; --uninstall removes them and keeps the committed
 # mode.json, which is the team's decision.
 MODE_LOCAL_FILES = (".mode.local.json", ".mode-log.jsonl", ".mode-seen.json",
-                    ".mode-snapshot.json")
+                    ".mode-snapshot.json", ".environment.local.json")
 
 # The clause v1.10.0 retired ("never use pnpm/yarn/bun") and its replacement;
 # re-running the installer swaps one for the other in an existing section.
@@ -197,6 +239,20 @@ NEW_MANAGER_CLAUSE = (
     "use a package manager other than `npm`/`npx`, `pip`, `uv`, `pnpm`, `bun` or "
     "Yarn Berry 4.14+ (`pipx`, `poetry`, `conda`, `corepack` and Yarn Plug'n'Play "
     "are refused; Yarn Classic and `bench` are gated),")
+# The approval sentence before owner trust (v1.12.4), and its replacement.
+OLD_PERMISSION_CLAUSE = "required for every new project package/version approval.\n"
+NEW_PERMISSION_CLAUSE = (
+    "required for every new project package/version approval, except the packages\n"
+    "of an upstream Frappe app (GitHub owner `frappe`), which Package Guard approves\n"
+    "itself unless a person has turned owner trust off.\n")
+
+# The hand-edit rule before v1.12.4, which read as forbidding the one way a Frappe custom app declares a
+# package, and its replacement.
+OLD_HAND_EDIT_CLAUSE = ("lockfiles to add a\ndependency, use a package manager other than `npm`/`npx`, `pip`, "
+                        "`uv`, `pnpm`,\n")
+NEW_HAND_EDIT_CLAUSE = ("lockfiles to add a\ndependency (a Frappe custom app declares its own in its `pyproject.toml`, "
+                        "and\n`bench setup requirements` reviews them), use a package manager other than\n"
+                        "`npm`/`npx`, `pip`, `uv`, `pnpm`,\n")
 
 # Plugin projects: the guard's code lives in the plugin, so the section names no
 # file-install hook path. The plugin's own hook enforces the file locks.
@@ -206,14 +262,18 @@ PLUGIN_PACKAGES_SECTION = """\
 User trust catalogs identify established packages; they never grant project
 installation approval. Never change `~/.config/package-guard/` or the bundled
 `trusted-packages.json` to make an installation pass. Human permission is
-required for every new project package/version approval.
+required for every new project package/version approval, except the packages
+of an upstream Frappe app (GitHub owner `frappe`), which Package Guard approves
+itself unless a person has turned owner trust off.
 
 Every Bash command passes the Package Guard plugin's PreToolUse hook, and every
 one is reconciled against disk afterwards. Before adding, syncing, or running any
 dependency-touching command, invoke the `package-guard` skill and follow it.
 
 Never: hand-edit `package.json` / `pyproject.toml` / lockfiles to add a
-dependency, use a package manager other than `npm`/`npx`, `pip`, `uv`, `pnpm`,
+dependency (a Frappe custom app declares its own in its `pyproject.toml`, and
+`bench setup requirements` reviews them), use a package manager other than
+`npm`/`npx`, `pip`, `uv`, `pnpm`,
 `bun` or Yarn Berry 4.14+ (`pipx`, `poetry`, `conda`, `corepack` and Yarn
 Plug'n'Play are refused; Yarn Classic and `bench` are gated), wrap installs in
 `sh -c`/`eval`, use any
@@ -313,6 +373,12 @@ def _guard_settings() -> tuple[dict[str, list], list[str]]:
             e for e in entries
             if any(HOOK_MARK in h.get("command", "") for h in e.get("hooks", []))
         ]
+        for entry in mine:
+            if "matcher" in entry:
+                entry["matcher"] = GATE_MATCHER
+            if event in ON_FAILURE:
+                for hook in entry["hooks"]:
+                    _set_on_failure(hook, event)
         if mine:
             hooks[event] = mine
     deny = [r for r in settings.get("permissions", {}).get("deny", [])
@@ -381,6 +447,75 @@ def _load_json(path: Path, what: str) -> dict:
     return data
 
 
+def _is_guard_entry(entry: dict) -> bool:
+    hooks = entry.get("hooks")
+    return isinstance(hooks, list) and any(
+        isinstance(h, dict) and HOOK_MARK in h.get("command", "") for h in hooks)
+
+
+def _widened(matcher) -> str | None:
+    """`matcher` with the GATE_MATCHER tools it lacks appended, or None when it needs none.
+
+    A guard entry with no matcher, or `*` / "", already sees every tool. Tools the
+    project added itself are kept, so a re-run only ever widens."""
+    if not isinstance(matcher, str) or matcher in ("", "*"):
+        return None
+    have = matcher.split("|")
+    missing = [tool for tool in GATE_MATCHER.split("|") if tool not in have]
+    return "|".join(have + missing) if missing else None
+
+
+def _set_on_failure(hook: dict, event: str) -> bool:
+    """Give a guard hook its event's failure behaviour; True when that changed it."""
+    if hook.get("onFailure") == ON_FAILURE[event]:
+        return False
+    hook["onFailure"] = ON_FAILURE[event]
+    if "_comment" in hook:
+        hook["_comment"] = GATE_COMMENT
+    return True
+
+
+def _guard_hooks(settings: dict, event: str) -> list[dict]:
+    """The guard's own hook objects registered for `event` in a settings file."""
+    entries = settings.get("hooks", {}).get(event)
+    return [
+        h for e in (entries if isinstance(entries, list) else ())
+        if isinstance(e, dict) and isinstance(e.get("hooks"), list)
+        for h in e["hooks"]
+        if isinstance(h, dict) and HOOK_MARK in h.get("command", "")
+    ]
+
+
+def claude_version() -> tuple[int, ...] | None:
+    """The version `claude --version` reports on this machine, or None."""
+    exe = shutil.which("claude")
+    if exe is None:
+        return None
+    try:
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"(\d+)\.(\d+)\.(\d+)", out.stdout)
+    return tuple(int(n) for n in found.groups()) if found else None
+
+
+def on_failure_support(version: tuple[int, ...] | None) -> tuple[bool | None, str]:
+    """(True, ok) / (False, too old) / (None, unknown) for the gate's onFailure: block."""
+    if version is None:
+        return None, (
+            f"Claude Code version unknown (no answer from `claude --version` here). The "
+            f"PreToolUse gate fails closed only on Claude Code {_SINCE} or newer; check "
+            "the version on every machine that runs this project.")
+    shown = ".".join(map(str, version))
+    if version < ON_FAILURE_SINCE:
+        return False, (
+            f"Claude Code {shown} is older than {_SINCE}: it does not honour the gate's "
+            "onFailure: block, so a guard hook that cannot start or times out lets the "
+            "command through, and how it treats the unknown key is not documented. "
+            f"Update Claude Code to {_SINCE} or newer.")
+    return True, f"Claude Code {shown} honours the gate's onFailure: block ({_SINCE}+)"
+
+
 def _merge_settings(target: Path, sandbox: bool = False) -> list[str]:
     path = target / SETTINGS
     settings = _load_json(path, "the guard") if path.exists() else {}
@@ -397,6 +532,19 @@ def _merge_settings(target: Path, sandbox: bool = False) -> list[str]:
     registered = settings.setdefault("hooks", {})
     for event, entries in hooks.items():
         existing = registered.setdefault(event, [])
+        # An older install matched `Bash` alone: widen it in place.
+        for entry in existing:
+            if not isinstance(entry, dict) or not _is_guard_entry(entry):
+                continue
+            widened = _widened(entry.get("matcher"))
+            if widened is not None:
+                entry["matcher"] = widened
+                changed.append(f"hook matcher  {event} -> {widened}")
+        # An older install's gate had no onFailure and failed open: add it in place.
+        if event in ON_FAILURE:
+            for hook in _guard_hooks(settings, event):
+                if _set_on_failure(hook, event):
+                    changed.append(f"hook onFailure  {event} -> {ON_FAILURE[event]}")
         present = {
             h.get("command") for e in existing for h in e.get("hooks", [])
         }
@@ -409,10 +557,12 @@ def _merge_settings(target: Path, sandbox: bool = False) -> list[str]:
 
     if sandbox:
         changed += _merge_sandbox(settings)
+    else:
+        changed += _merge_exclusions(settings)
 
     if changed:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+        path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8", newline="\n")
     return changed
 
 
@@ -425,6 +575,16 @@ def _sandbox_list(sandbox: dict, keys: tuple[str, ...], create: bool) -> list | 
     return node.setdefault(keys[-1], []) if create else node.get(keys[-1])
 
 
+def _merge_exclusions(settings: dict) -> list[str]:
+    """Add only the guard CLI's `excludedCommands`, without turning the sandbox on. They are
+    inert while the sandbox is off, and keep the CLI working when the user's own settings turn
+    it on."""
+    sandbox = settings.setdefault("sandbox", {})
+    if not isinstance(sandbox, dict):
+        raise InstallError(f"{SETTINGS} 'sandbox' must be a JSON object")
+    return _merge_sandbox_lists(sandbox, SANDBOX_LISTS[:1])
+
+
 def _merge_sandbox(settings: dict) -> list[str]:
     """Turn the sandbox on and add the guard's entries; keep the rest."""
     sandbox = settings.setdefault("sandbox", {})
@@ -435,7 +595,19 @@ def _merge_sandbox(settings: dict) -> list[str]:
         if sandbox.get(key) is not value:
             sandbox[key] = value
             changed.append(f"sandbox  {key} = {json.dumps(value)}")
-    for keys, entries in SANDBOX_LISTS:
+    changed += _merge_sandbox_lists(sandbox, SANDBOX_LISTS)
+    allow = settings.setdefault("permissions", {}).setdefault("allow", [])
+    if not isinstance(allow, list):
+        raise InstallError(f"{SETTINGS} permissions.allow must be a JSON array")
+    if SANDBOX_ALLOW_RULE not in allow:
+        allow.append(SANDBOX_ALLOW_RULE)
+        changed.append(f"allow rule  {SANDBOX_ALLOW_RULE}")
+    return changed
+
+
+def _merge_sandbox_lists(sandbox: dict, lists) -> list[str]:
+    changed = []
+    for keys, entries in lists:
         present = _sandbox_list(sandbox, keys, create=True)
         if not isinstance(present, list):
             raise InstallError(f"{SETTINGS} sandbox.{'.'.join(keys)} must be a JSON array")
@@ -443,12 +615,6 @@ def _merge_sandbox(settings: dict) -> list[str]:
             if entry not in present:
                 present.append(entry)
                 changed.append(f"sandbox  {'.'.join(keys)}  {entry}")
-    allow = settings.setdefault("permissions", {}).setdefault("allow", [])
-    if not isinstance(allow, list):
-        raise InstallError(f"{SETTINGS} permissions.allow must be a JSON array")
-    if SANDBOX_ALLOW_RULE not in allow:
-        allow.append(SANDBOX_ALLOW_RULE)
-        changed.append(f"allow rule  {SANDBOX_ALLOW_RULE}")
     return changed
 
 
@@ -485,11 +651,12 @@ def _sandbox_missing(settings: dict) -> list[str]:
 
 
 def _sandbox_present(settings: dict) -> bool:
-    """Any of the guard's sandbox flags or entries: the project opted in once."""
+    """Any of the guard's sandbox flags or entries: the project opted in once. The CLI
+    exclusions alone do not count: every install writes them."""
     sandbox = settings.get("sandbox")
     if not isinstance(sandbox, dict):
         return False
-    for keys, entries in (*SANDBOX_LISTS, *LEGACY_SANDBOX_LISTS):
+    for keys, entries in (*SANDBOX_LISTS[1:], *LEGACY_SANDBOX_LISTS):
         present = _sandbox_list(sandbox, keys, create=False)
         if isinstance(present, list) and set(entries) & set(present):
             return True
@@ -553,22 +720,27 @@ def _append_claude_md(target: Path, plugin: bool = False) -> list[str]:
                 start = text.find(CLAUDE_MD_HEADING)
                 end = text.find("\n## ", start + len(CLAUDE_MD_HEADING))
                 tail = "" if end < 0 else "\n" + text[end + 1:]
-                path.write_text(text[:start] + section + tail, encoding="utf-8")
+                path.write_text(text[:start] + section + tail, encoding="utf-8", newline="\n")
                 return [f"updated  CLAUDE.md {CLAUDE_MD_HEADING} (plugin wording)"]
-            # Upgrade: swap only the retired manager clause, so a section the
-            # project has edited keeps its own wording.
-            if OLD_MANAGER_CLAUSE in _section_of(text):
-                start = text.find(CLAUDE_MD_HEADING)
-                end = text.find("\n## ", start + len(CLAUDE_MD_HEADING))
-                end = len(text) if end < 0 else end
-                body = text[start:end].replace(OLD_MANAGER_CLAUSE, NEW_MANAGER_CLAUSE)
-                path.write_text(text[:start] + body + text[end:], encoding="utf-8")
-                return [f"updated  CLAUDE.md {CLAUDE_MD_HEADING} (package manager wording)"]
-            return []
+            # Upgrade: swap only retired clauses, so a section the project has
+            # edited keeps its own wording.
+            start = text.find(CLAUDE_MD_HEADING)
+            end = text.find("\n## ", start + len(CLAUDE_MD_HEADING))
+            end = len(text) if end < 0 else end
+            body, changed = text[start:end], []
+            for old, new, label in ((OLD_MANAGER_CLAUSE, NEW_MANAGER_CLAUSE, "package manager wording"),
+                                    (OLD_PERMISSION_CLAUSE, NEW_PERMISSION_CLAUSE, "Frappe approval wording"),
+                                    (OLD_HAND_EDIT_CLAUSE, NEW_HAND_EDIT_CLAUSE, "Frappe custom app wording")):
+                if old in body:
+                    body = body.replace(old, new)
+                    changed.append(f"updated  CLAUDE.md {CLAUDE_MD_HEADING} ({label})")
+            if changed:
+                path.write_text(text[:start] + body + text[end:], encoding="utf-8", newline="\n")
+            return changed
         joiner = "" if text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
-        path.write_text(text + joiner + section, encoding="utf-8")
+        path.write_text(text + joiner + section, encoding="utf-8", newline="\n")
     else:
-        path.write_text("# Project instructions\n\n" + section, encoding="utf-8")
+        path.write_text("# Project instructions\n\n" + section, encoding="utf-8", newline="\n")
     return [f"section  CLAUDE.md {CLAUDE_MD_HEADING}"]
 
 
@@ -579,11 +751,11 @@ def _seed_state(target: Path) -> list[str]:
     for name, payload in (("vetted.json", EMPTY_VETTED), ("declined.json", EMPTY_DECLINED)):
         path = state / name
         if not path.exists():
-            path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
             changed.append(f"seeded  {STATE_DIR / name}")
     ignore = state / "reports" / ".gitignore"
     if not ignore.exists():
-        ignore.write_text(REPORTS_GITIGNORE, encoding="utf-8")
+        ignore.write_text(REPORTS_GITIGNORE, encoding="utf-8", newline="\n")
         changed.append(f"seeded  {STATE_DIR / 'reports' / '.gitignore'}")
     return changed
 
@@ -595,9 +767,24 @@ def _append_gitignore(target: Path) -> list[str]:
     missing = [line for line in GITIGNORE_LINES if line not in present]
     if not missing:
         return []
-    block = "\n".join([GITIGNORE_HEADER, *missing]) + "\n"
-    joiner = "" if not text or text.endswith("\n") else "\n"
-    path.write_text(text + joiner + block, encoding="utf-8")
+    lines = text.splitlines()
+    header = next((i for i, line in enumerate(lines) if line.strip() == GITIGNORE_HEADER), None)
+    if header is None:
+        block = "\n".join([GITIGNORE_HEADER, *missing]) + "\n"
+        joiner = "" if not text or text.endswith("\n") else "\n"
+        path.write_text(text + joiner + block, encoding="utf-8", newline="\n")
+    else:
+        # An upgrade: the new lines join the block under the existing header, after its last
+        # guard line, so a second header is never written. Whatever the person put inside the
+        # block stays where it is.
+        at = header + 1
+        for i in range(header + 1, len(lines)):
+            if not lines[i].strip():
+                break
+            if lines[i].strip() in GITIGNORE_LINES:
+                at = i + 1
+        path.write_text("\n".join(lines[:at] + missing + lines[at:]) + "\n", encoding="utf-8",
+                        newline="\n")
     return [f"ignored  {line}" for line in missing]
 
 
@@ -611,7 +798,7 @@ def _append_gitattributes(target: Path) -> list[str]:
         return []
     block = "\n".join([GITATTRIBUTES_HEADER, *missing]) + "\n"
     joiner = "" if not text or text.endswith("\n") else "\n"
-    path.write_text(text + joiner + block, encoding="utf-8")
+    path.write_text(text + joiner + block, encoding="utf-8", newline="\n")
     return [f"attributes  {line}" for line in missing]
 
 
@@ -628,7 +815,7 @@ def install(target: Path, sandbox: bool = False) -> list[str]:
     changed += _seed_state(target)
     changed += _append_gitignore(target)
     changed += _append_gitattributes(target)
-    (target / VERSION_FILE).write_text(source_version() + "\n", encoding="utf-8")
+    (target / VERSION_FILE).write_text(source_version() + "\n", encoding="utf-8", newline="\n")
     return changed
 
 
@@ -707,7 +894,7 @@ def seed_user_catalog(path: Path | None = None) -> str:
     path = path or Path.home() / ".config/package-guard/trusted-packages.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with path.open("x", encoding="utf-8") as output:
+        with path.open("x", encoding="utf-8", newline="\n") as output:
             output.write((SOURCE / HOOK_DIR / "trusted-packages.json").read_text(encoding="utf-8"))
     except FileExistsError:
         return f"kept     {path} (user catalog already exists)"
@@ -719,7 +906,7 @@ def check(target: Path, sandbox: bool = False) -> list[tuple[bool, str]]:
     rows.append(((target / HOOK_DIR / "run.sh").is_file(), f"{HOOK_DIR}/run.sh"))
 
     path = target / SETTINGS
-    hooks_ok = deny_ok = False
+    hooks_ok = deny_ok = matcher_ok = failure_ok = False
     if path.exists():
         try:
             settings = _load_json(path, "the guard")
@@ -738,10 +925,26 @@ def check(target: Path, sandbox: bool = False) -> list[tuple[bool, str]]:
             for h in e["hooks"]
         }
         hooks_ok = wanted.issubset(commands)
+        guard_entries = [
+            e for entries in settings.get("hooks", {}).values() if isinstance(entries, list)
+            for e in entries if isinstance(e, dict) and _is_guard_entry(e)
+        ]
+        matcher_ok = bool(guard_entries) and all(
+            _widened(e.get("matcher")) is None for e in guard_entries)
+        failure_ok = all(
+            _guard_hooks(settings, event)
+            and all(h.get("onFailure") == value for h in _guard_hooks(settings, event))
+            for event, value in ON_FAILURE.items())
         deny_ok = all(
             r in settings.get("permissions", {}).get("deny", []) for r in _guard_settings()[1]
         )
     rows.append((hooks_ok, f"{SETTINGS} registers the three hooks via run.sh"))
+    rows.append((matcher_ok, f"{SETTINGS} runs the guard on {GATE_MATCHER.replace('|', ' and ')} "
+                 "commands" + ("" if matcher_ok or not hooks_ok else
+                               "; re-run the installer, which widens the matcher")))
+    rows.append((failure_ok, f"{SETTINGS} blocks the command when the PreToolUse hook "
+                 "cannot run (onFailure: block)" + ("" if failure_ok or not hooks_ok else
+                                                    "; re-run the installer, which adds it")))
     rows.append((deny_ok, f"{SETTINGS} denies Edit/Write under {STATE_DIR}"))
     lock_ok = path.exists() and all(
         r in settings.get("permissions", {}).get("deny", []) for r in LOCK_DENY
@@ -852,7 +1055,7 @@ def _remove_file_install(target: Path) -> list[str]:
         if _remove_sandbox(settings):
             changed.append("removed  sandbox settings")
         if changed:
-            settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+            settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8", newline="\n")
     return changed
 
 
@@ -863,7 +1066,7 @@ def uninstall(target: Path) -> list[str]:
     # are committed project history and deleting them is the owner's call.
     state = target / STATE_DIR
     if state.is_dir():
-        for name in (".stop-state.json", ".disk-state.json", ".disk-findings.json",
+        for name in (".stop-state.json", ".disk-state.json", ".disk-findings.json", ".inflight.json",
                      ".transitive-state.json", ".environments.json") + MODE_LOCAL_FILES:
             if (state / name).exists():
                 (state / name).unlink()
@@ -879,7 +1082,7 @@ def uninstall(target: Path) -> list[str]:
             start = text.find(CLAUDE_MD_HEADING)
             end = text.find("\n## ", start + len(CLAUDE_MD_HEADING))
             cut = text[:start].rstrip() + ("\n\n" + text[end + 1:] if end >= 0 else "\n")
-            claude_md.write_text(cut, encoding="utf-8")
+            claude_md.write_text(cut, encoding="utf-8", newline="\n")
             changed.append(f"removed  CLAUDE.md {CLAUDE_MD_HEADING}")
 
     gitignore = target / ".gitignore"
@@ -888,7 +1091,7 @@ def uninstall(target: Path) -> list[str]:
         drop = set(GITIGNORE_LINES) | {GITIGNORE_HEADER}
         kept = [l for l in lines if l.strip() not in drop]
         if len(kept) != len(lines):
-            gitignore.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+            gitignore.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8", newline="\n")
             changed.append("removed  .gitignore lines")
 
     attributes = target / ".gitattributes"
@@ -898,19 +1101,54 @@ def uninstall(target: Path) -> list[str]:
         kept = [l for l in lines if l.strip() not in drop]
         if len(kept) != len(lines):
             if kept:
-                attributes.write_text("\n".join(kept) + "\n", encoding="utf-8")
+                attributes.write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
             else:
                 attributes.unlink()
             changed.append("removed  .gitattributes lines")
     return changed
 
 
-GIT_ADD = (
-    "git add .claude/hooks/package_guard .claude/agents/package-vetter.md "
-    ".claude/skills/package-guard .claude/settings.json "
-    ".claude/package-guard/vetted.json .claude/package-guard/declined.json "
-    ".claude/package-guard/reports/.gitignore CLAUDE.md .gitignore .gitattributes"
-)
+# What each run changes, as the paths its printed `git add` and `git commit` name (POSIX
+# form: Git for Windows' sh reads a backslash as an escape).
+STATE_PATHS = tuple(p.as_posix() for p in (
+    STATE_DIR / "vetted.json", STATE_DIR / "declined.json", STATE_DIR / "reports" / ".gitignore"))
+# --plugin: the project state; a migration also removes the file install and edits settings.json.
+PLUGIN_PATHS = (*STATE_PATHS, "CLAUDE.md", ".gitignore")
+MIGRATED_PATHS = (*(c.as_posix() for c in COMPONENTS), SETTINGS.as_posix())
+# The file install, fresh or upgraded. Every path is on disk after it.
+INSTALL_PATHS = (*(c.as_posix() for c in COMPONENTS), SETTINGS.as_posix(), *STATE_PATHS,
+                 "CLAUDE.md", ".gitignore", ".gitattributes")
+GIT_ADD = "git add " + " ".join(INSTALL_PATHS)
+# How to run this file, as install.sh and run.sh (the plugin's pg-run) run it: the guard
+# needs uv anyway, and the python3 of a stock Mac is 3.9, below the floor. The printed
+# --check line and DETAILS's Check and Remove commands use it.
+INSTALLER_COMMAND = f"{CLI_PREFIX} --python 3.11"
+
+
+def _git_tracked(target: Path, paths: list[str]) -> set[str] | None:
+    """Which of `paths` git tracks in the target's repository (the path or a file below it);
+    None when git cannot say (no git, or not a repository)."""
+    try:
+        out = subprocess.run(["git", "-C", str(target), "ls-files", "-z", "--", *paths],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    files = out.stdout.split("\0")
+    return {p for p in paths if any(f == p or f.startswith(p + "/") for f in files)}
+
+
+def _commit_lines(target: Path, paths, message: str) -> list[str]:
+    """The `git add` and `git commit` of exactly `paths`, run in `target`.
+
+    The commit names the paths too, so it takes nothing else the person had staged. A path
+    no longer on disk is named only when git tracks it, since its removal is then the
+    change: git refuses a path it has never seen, and that one refusal adds nothing."""
+    gone = [p for p in paths if not (target / p).exists()]
+    tracked = _git_tracked(target, gone) if gone else set()
+    listed = " ".join(p for p in paths if p not in gone or tracked is None or p in tracked)
+    return [f"git add {listed}", f'git commit -m "{message}" -- {listed}']
 
 
 def _settings_or_empty(target: Path) -> dict:
@@ -920,9 +1158,10 @@ def _settings_or_empty(target: Path) -> dict:
         return {}
 
 
-def _next_steps(target: Path, sandboxed: bool) -> list[str]:
+def _next_steps(target: Path, sandboxed: bool, upgraded: bool = False) -> list[str]:
     """What the person who ran the installer does next, in order."""
-    lines = ["", f"Package Guard installed in {target}: {source_version()}", ""]
+    lines = ["", f"Package Guard {'updated' if upgraded else 'installed'} in {target}: "
+             f"{source_version()}", ""]
     if sandboxed:
         lines += [
             "Sandbox: ON. Bash cannot write the guard's files or approvals; every host",
@@ -937,12 +1176,13 @@ def _next_steps(target: Path, sandboxed: bool) -> list[str]:
     lines += ["", "Next:"]
     step = 1
     if Path.cwd().resolve() != target:
-        lines.append(f"  {step}. cd {target}")
+        lines.append(f"  {step}. cd {shlex.quote(str(target))}")
         step += 1
     lines += [
-        f"  {step}. Commit the guard, so teammates who clone the repo get it:",
-        f"       {GIT_ADD}",
-        '       git commit -m "Add Package Guard"',
+        f"  {step}. Commit the {'update' if upgraded else 'guard'}, so teammates who "
+        f"{'pull' if upgraded else 'clone the repo'} get it:",
+        *(f"       {line}" for line in _commit_lines(
+            target, INSTALL_PATHS, "Update Package Guard" if upgraded else "Add Package Guard")),
         f"  {step + 1}. Start Claude Code here (restart it if it is open) and run /hooks:",
         "       PreToolUse -> Bash must be listed.",
         f"  {step + 2}. Ask Claude to add a package. You approve each new package once,",
@@ -950,7 +1190,8 @@ def _next_steps(target: Path, sandboxed: bool) -> list[str]:
         "",
         "Every machine that runs Claude Code here needs uv with Python 3.11",
         "(uv python install 3.11), or a python3.11 on PATH.",
-        f"Check the install any time: python3 {SOURCE / 'install.py'} {target} --check",
+        f"Check the install any time: {INSTALLER_COMMAND} {shlex.quote(str(SOURCE / 'install.py'))} "
+        f"{shlex.quote(str(target))} --check",
     ]
     return lines
 
@@ -972,7 +1213,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if sys.version_info < (3, 11):
-        print("install.py: needs Python 3.11 or newer (the guard's own floor).", file=sys.stderr)
+        words = [str(SOURCE / "install.py"), *(sys.argv[1:] if argv is None else argv)]
+        print("install.py: needs Python 3.11 or newer (the guard's own floor). Run it with uv:\n"
+              f"  {INSTALLER_COMMAND} {' '.join(shlex.quote(w) for w in words)}", file=sys.stderr)
         return 2
 
     target = Path(args.project).expanduser().resolve()
@@ -1000,14 +1243,27 @@ def main(argv: list[str] | None = None) -> int:
                 for ok, what in rows:
                     print(f"{'pass' if ok else 'MISSING'}  {what}")
                 return 0 if all(ok for ok, _ in rows) else 1
+            migrating = has_file_install(target)
             for line in install_plugin(target):
                 print(line)
             print("")
-            print(f"Package Guard project state is set up in {target}.")
-            print("Commit it so teammates share it:")
-            print(f"  git add {STATE_DIR / 'vetted.json'} {STATE_DIR / 'declined.json'} "
-                  f"{STATE_DIR / 'reports' / '.gitignore'} CLAUDE.md .gitignore")
-            print("If this project had the file-based install, restart Claude Code so its old hooks unload.")
+            if migrating:
+                # The removed hook code and settings.json entries are committed too: a teammate
+                # who pulls only the rest keeps the old hooks, and both guards run.
+                print(f"Package Guard moved to the plugin in {target}: the file install is removed, "
+                      "your approvals are kept.")
+                print("Commit all of it, so teammates who pull do not keep the old hooks beside the plugin:")
+            else:
+                print(f"Package Guard project state is set up in {target}.")
+                print("Commit it so teammates share it:")
+            if Path.cwd().resolve() != target:
+                print(f"  cd {shlex.quote(str(target))}")
+            paths = (*MIGRATED_PATHS, *PLUGIN_PATHS) if migrating else PLUGIN_PATHS
+            for line in _commit_lines(target, paths, "Move Package Guard to the plugin" if migrating
+                                      else "Set up Package Guard"):
+                print(f"  {line}")
+            if migrating:
+                print("Restart Claude Code so the old hooks unload.")
             return 0
         if args.check:
             rows = check(target, args.sandbox)
@@ -1015,12 +1271,15 @@ def main(argv: list[str] | None = None) -> int:
                   f"; this clone is {source_version()}")
             for ok, what in rows:
                 print(f"{'pass' if ok else 'MISSING'}  {what}")
-            return 0 if all(ok for ok, _ in rows) else 1
+            supported, said = on_failure_support(claude_version())
+            print(f"{'pass' if supported else 'note' if supported is None else 'TOO OLD'}  {said}")
+            return 0 if all(ok for ok, _ in rows) and supported is not False else 1
         if args.uninstall:
             for line in uninstall(target):
                 print(line)
             print("Restart the Claude Code session for the hooks to unload.")
             return 0
+        upgraded = (target / HOOK_DIR).exists()
         changed = install(target, args.sandbox)
         seed_error = None
         if args.init_user_trust:
@@ -1033,7 +1292,11 @@ def main(argv: list[str] | None = None) -> int:
                 seed_error = exc
         for line in changed:
             print(line)
-        for line in _next_steps(target, args.sandbox or _sandbox_present(_settings_or_empty(target))):
+        supported, said = on_failure_support(claude_version())
+        if not supported:
+            print(f"{'note' if supported is None else 'WARNING'}  {said}")
+        for line in _next_steps(target, args.sandbox or _sandbox_present(_settings_or_empty(target)),
+                                upgraded):
             print(line)
         if seed_error is not None:
             print(f"install.py: the user catalog was not seeded ({seed_error}); "

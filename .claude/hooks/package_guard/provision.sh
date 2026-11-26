@@ -56,7 +56,7 @@ uv said: $(printf '%s' "$output" | tail -n 3)"
 fi
 
 emit "Package Guard needs uv, installed once. Until then every Bash command and file edit will be blocked.
-Install uv $UV_VERSION, then restart Claude Code (the guard then installs Python $PG_PYTHON by itself):
+Install uv $UV_VERSION, then restart Claude Code (the plugin then runs uv python install $PG_PYTHON by itself):
   macOS or Linux:  curl -LsSf https://astral.sh/uv/$UV_VERSION/install.sh | sh
   Windows (needs Git for Windows too):  powershell -ExecutionPolicy ByPass -c \"irm https://astral.sh/uv/$UV_VERSION/install.ps1 | iex\""
 exit 0

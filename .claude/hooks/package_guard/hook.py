@@ -13,6 +13,8 @@ closed (deny / exit 2). Standard library only.
 from __future__ import annotations
 
 import dataclasses
+import functools
+import glob
 import json
 import os
 import re
@@ -22,7 +24,9 @@ import subprocess
 import sys
 import textwrap
 import time
+import zipfile
 from concurrent import futures
+from datetime import timedelta
 from pathlib import Path
 from typing import NamedTuple
 
@@ -53,12 +57,14 @@ try:
     import legacy  # noqa: E402
     import bun_lock  # noqa: E402,F401
     import disk_guard  # noqa: E402
+    import environment as pg_environment  # noqa: E402
     import lock_errors  # noqa: E402,F401
     import manifest as pg_manifest  # noqa: E402
     import mode as pg_mode  # noqa: E402
     import pm_config  # noqa: E402
     import pnpm_lock  # noqa: E402,F401
     import parser as pg_parser  # noqa: E402
+    import shell as pg_shell  # noqa: E402
     import sources  # noqa: E402
     import store  # noqa: E402
     import transcript  # noqa: E402
@@ -77,20 +83,68 @@ _REQUIRED_CLI_FLAGS = {"--no-project", "--no-config", "--no-python-downloads"}
 # A state-changing call to Package Guard's own CLI. If this appears in a command
 # that _guard_cli_call() could not recognise as a clean, standalone invocation
 # (compound syntax, a wrapper, unbalanced quotes), the human approval gate would
-# be skipped silently — so fail closed instead. Deliberately narrow: 'show' and
-# ordinary reads of the source file (cat/grep) are unaffected. `reconcile` and
+# be skipped silently — so fail closed instead. Narrow in its verbs: 'show' and
+# ordinary reads of the source file (cat/grep) are unaffected; not in where the CLI
+# lives (`_names_cli_verb` reads every other path to it). `reconcile` and
 # `audit` are here because an installed project's sandbox excludes them: a
 # wrapped or prefixed form would run outside it. `mode` is here because only
 # its exact standalone form is told apart from turning the guard down; it is
 # matched only as a word of its own, so `cli.py mode.py` (two file names) is not.
-_GUARD_CLI_HINT = re.compile(
-    r"package_guard/cli\.py\s+(?:(?:approve|decline|undecline|revoke|reconcile|audit)\b"
-    r"|(?:mode|baseline|git-owners|bench-config)(?![\w.\-]))")
-# A plugin's guard lives wherever the plugin is installed, so any cli.py named
-# with one of those verbs counts.
-_PLUGIN_CLI_HINT = re.compile(
-    r"cli\.py\s+(?:(?:approve|decline|undecline|revoke|reconcile|audit)\b"
-    r"|(?:mode|baseline|git-owners|bench-config)(?![\w.\-]))")
+# `on`, `warn` and `off` are spellings of `mode` (mode.FRIENDLY_VERBS), so a wrapped
+# `cli.py off` fails closed exactly as a wrapped `cli.py mode off` does; `on` is also
+# in the sandbox's excluded commands (install.SANDBOX_EXCLUDED), as `mode` is, because
+# it writes guard state. `status` is the fourth spelling but is not here, as `show` is
+# not: it only reads, and in a plugin any `cli.py status` would match, which would
+# refuse the user's own `python cli.py status` in other projects. `env` declares the
+# bench's environment (environment.py): in a plugin only `env dev` counts, for the
+# same reason, since `env` and `env test` only show or tighten.
+_STATE_VERBS = (r"(?P<verb>(?:approve|decline|undecline|revoke|reconcile|audit)\b"
+                r"|(?:on|warn|off|mode|env|baseline|git-owners|bench-config)(?![\w.\-]))")
+_PLUGIN_STATE_VERBS = (r"(?P<verb>(?:approve|decline|undecline|revoke|reconcile|audit)\b"
+                       r"|(?:on|warn|off|mode|baseline|git-owners|bench-config)(?![\w.\-])"
+                       r"|env\s+(?:--root\s+\S+\s+)?dev\b)")
+_GUARD_CLI_HINT = re.compile(r"package_guard/cli\.py[\"']?\s+" + _STATE_VERBS)
+# A plugin's guard lives wherever the plugin is installed, and it gates every project
+# on the machine, where `cli.py` is one of the most common file names. So a cli.py named
+# with one of those verbs counts only when it may be this guard's own
+# (`_may_be_own_cli`): `python src/cli.py audit` in someone's project is not. A file
+# install reads a relative `cli.py` the same way (`_PROJECT_CLI_HINT`): run from inside
+# the guard's folder, or after a `cd` into it, `python3 cli.py approve` carries no
+# `package_guard/` for the hint above to see. Each path pattern starts only where a word
+# starts (`(?<!\S)`): it finds the same matches, and a 100,000-character word is read once
+# instead of once per character, which took the hook past its time limit.
+_PLUGIN_CLI_HINT = re.compile(r"(?<!\S)(?P<path>\S*)(?i:cli\.py)[\"']?\s+" + _PLUGIN_STATE_VERBS)
+_PROJECT_CLI_HINT = re.compile(r"(?<!\S)(?P<path>\S*)(?i:cli\.py)[\"']?\s+" + _STATE_VERBS)
+# The CLI run as a module: `python3 -m cli approve`, `-Bm cli`, `--module cli` (uv run),
+# `-m runpy cli`, `-m package_guard.cli`. Python's options that take no value may be
+# grouped in front of `m` (parser._python_module reads the same options).
+_MODULE_HEAD = (r"(?:^|[\s;&|(`'\"])-(?:[bBdEhiIOPqRsSuvVx]*m[ \t]*|-module(?:=|[ \t]+))"
+                r"(?:runpy[ \t]+)?(?P<module>[A-Za-z_][\w.]*)[\"']?\s+")
+_MODULE_CLI_HINT = re.compile(_MODULE_HEAD + _STATE_VERBS)
+_PLUGIN_MODULE_CLI_HINT = re.compile(_MODULE_HEAD + _PLUGIN_STATE_VERBS)
+# Any file named on the line with one of those verbs after it: a link to the guard's
+# cli.py made earlier (`python3 x.py approve`) is the guard's CLI under another name.
+# Counted only when the file system shows it is (`_may_be_own_cli`, strict).
+_WORD_START = r"(?<![^\s;&|()<>`'\"])"
+_WORD_CLI_HINT = re.compile(_WORD_START + r"(?P<path>[^\s;&|()<>`'\"]+)[\"']?\s+" + _STATE_VERBS)
+_PLUGIN_WORD_CLI_HINT = re.compile(_WORD_START + r"(?P<path>[^\s;&|()<>`'\"]+)[\"']?\s+"
+                                   + _PLUGIN_STATE_VERBS)
+# Python code on the line (`-c`, a heredoc, a pipe): what it runs cannot be read, so code
+# that loads the guard's own modules from its folder (`import cli`, `import store`,
+# `runpy.run_path('…/cli.py')`) is refused whatever it does with them.
+_PYTHON_WORD = re.compile(r"(?:^|[\s;&|(`'\"/=])(?:[\w.-]*(?:python|pypy|graalpy)[\w.-]*|py)"
+                          r"(?=[\s;&|)`'\"]|$)", re.IGNORECASE)
+_IMPORT_FROM = re.compile(r"\bfrom[ \t]+(?P<module>[\w.]+)[ \t]+import[ \t]+\(?(?P<names>[\w., \t]+)")
+_IMPORT_PLAIN = re.compile(r"(?<![\w.])import[ \t]+(?P<names>[\w.]+(?:[ \t]+as[ \t]+\w+)?"
+                           r"(?:[ \t]*,[ \t]*[\w.]+(?:[ \t]+as[ \t]+\w+)?)*)")
+_IMPORT_CALL = re.compile(r"\b(?:run_module|import_module|__import__|find_spec)[ \t]*\([ \t]*"
+                          r"(?P<q>['\"])(?P<module>[\w.]+)(?P=q)")
+_FILE_LOADERS = re.compile(r"\b(?:run_path|open|exec|execfile|compile|spec_from_file_location"
+                           r"|SourceFileLoader|load_source|read_text|read_bytes)\b")
+_PY_FILE_LITERAL = re.compile(r"['\"](?P<path>[^'\"\s]*\.py)['\"]", re.IGNORECASE)
+_SYS_PATH_ADD = re.compile(r"\bsys\.path\.(?:insert|append)[ \t]*\((?:[ \t]*-?\d+[ \t]*,)?[ \t]*"
+                           r"(?P<q>['\"])(?P<entry>[^'\"]*)(?P=q)[ \t]*\)")
+_PYTHONPATH_SET = re.compile(r"(?:^|[\s;&|(`'\"])PYTHONPATH=(?P<value>[^\s;&|()`]*)")
 # The guard's CLI reached some other way: the people's launcher `pg` given any
 # argument, or run.sh handed cli.py. Neither is a form the checks above can
 # read, so Claude is refused both and pointed at the one it may use. A plain
@@ -99,14 +153,1156 @@ _LAUNCHER_HINT = re.compile(r"package_guard/pg(?![\w.\-])\s+\S|run\.sh\s+\S*cli\
 # The shell removes quotes and backslashes before it runs anything, so
 # `'…/cli.py' approve`, `cli.py \mode` and `cli.py m''ode` are the same calls.
 _SHELL_QUOTING = re.compile(r"[\"'\\]")
+# Reading the launcher is not running it: a segment whose command word only reads files
+# (`cat`, `head`, `less`, `grep … pg`, `sed -n`, `wc`) is not a launcher run. Anything else
+# that names the launcher with an argument -- the launcher itself, `sh`/`bash` with it as the
+# script, `exec`, `source`, `.`, `xargs`, `env` -- still is.
+_SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|&\n()`]")
+_READING_WORDS = frozenset({"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep",
+                            "wc", "nl", "ls", "file", "stat", "sed"})
+_LAUNCHER_OPERAND = re.compile(r"[^-]\S*package_guard/pg")
+_SED_PRINT_SCRIPT = re.compile(r"(?:[0-9$,]+)?[p=]")
 
 
-def _names_cli_verb(command: str, plugin: bool) -> bool:
-    """The command text names a state-changing guard CLI verb, read as written
-    and again with the shell's quoting removed. Text only: a verb built from a
-    variable is out of reach, as for every hint here."""
-    hint = _PLUGIN_CLI_HINT if plugin else _GUARD_CLI_HINT
-    return bool(hint.search(command) or hint.search(_SHELL_QUOTING.sub("", command)))
+def _only_reads(segment: str) -> bool:
+    try:
+        words = shlex.split(segment)
+    except ValueError:
+        words = segment.split()
+    while words and re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0]):
+        words = words[1:]
+    if not words or os.path.basename(words[0]) not in _READING_WORDS:
+        return False
+    # Only a whole word that is the launcher's path is a file being read; an option value, a
+    # sed script or a longer string that merely holds it could be run (`sed 1e`).
+    for word in words[1:]:
+        if "run.sh" in word or ("package_guard/pg" in word and not _LAUNCHER_OPERAND.fullmatch(word)):
+            return False
+    if os.path.basename(words[0]) == "sed":
+        if "-n" not in words or any(w.startswith("-i") or w == "--in-place" for w in words):
+            return False
+        operands = [w for w in words[1:] if not w.startswith("-")]
+        return bool(operands) and _SED_PRINT_SCRIPT.fullmatch(operands[0]) is not None
+    return True
+
+
+# The launcher by any path (`sh pg approve`, `./pg off`, `../package_guard/pg on`): counted when
+# it resolves to the guard's own `pg` (`_runs_own_file`).
+_PG_WORD = re.compile(r"(?:^|(?<=[\s;&|()<>`'\"=]))(?P<path>(?:[^\s;&|()<>`'\"]*/)?pg)"
+                      r"(?![\w.\-])[\"']?[ \t]+\S")
+
+
+def _runs_launcher(command: str, cwd=None, owns=(), loose=False) -> bool:
+    """The command runs the people's launcher (`pg`) or hands `run.sh` the CLI, read as written
+    and again with the shell's quoting removed. Reading the launcher does not count. With
+    `owns` (the guard's own cli.py files), a `pg` named by a relative path or from inside
+    the guard's folder counts too."""
+    launchers = tuple(os.path.join(os.path.dirname(own), "pg") for own in owns)
+    for text in (command, _SHELL_QUOTING.sub("", command)):
+        for segment in _SEGMENT_SPLIT.split(text):
+            hit = _LAUNCHER_HINT.search(segment) or (launchers and any(
+                _runs_own_file(match.group("path"), text, cwd, launchers, loose)
+                for match in _PG_WORD.finditer(segment)))
+            if hit and not _only_reads(segment):
+                return True
+    return False
+
+# The guard's CLI run with its subcommand not written after it: handed over by `xargs`,
+# a pipe or an expansion (`echo approve <id> | xargs python3 …/cli.py`). The checks that
+# put a prompt in front of `approve` read the subcommand from the text, so such a run
+# would reach the CLI with no prompt.
+_CLI_RUNNERS = re.compile(r"(?:python[0-9.]*|pypy[0-9.]*|uv|uvx|xargs|env|sh|bash|zsh|dash|ksh|exec"
+                          r"|source|\.|nohup|time|command|sudo|parallel|cli\.py)")
+_CLI_NAMED = re.compile(r"package_guard/cli\.py(?:\s+(\S+))?")
+_CLI_WORDS_AFTER = frozenset({"show", "approve", "decline", "undecline", "revoke", "reconcile",
+                              "audit", "mode", "baseline", "git-owners", "bench-config", "env",
+                              "status", "on", "warn", "off", "--help", "-h"})
+
+
+# A cli.py named by a relative path, which `_runs_cli_blind` resolves.
+_CLI_NAMED_ANY = re.compile(r"(?:^|(?<=[\s;&|()<>`'\"=]))(?P<path>[^\s;&|()<>`'\"]*(?i:cli\.py))"
+                            r"(?![\w.\-])(?:\s+(?P<next>\S+))?")
+
+
+def _runs_cli_blind(command: str, cwd=None, owns=(), loose=False) -> bool:
+    for text in (command, _SHELL_QUOTING.sub("", command)):
+        for segment in _SEGMENT_SPLIT.split(text):
+            words = segment.split()
+            while words and re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0]):
+                words = words[1:]
+            if not words or not _CLI_RUNNERS.fullmatch(os.path.basename(words[0])):
+                continue
+            named = _CLI_NAMED.search(segment) if "package_guard/cli.py" in text else None
+            if named is not None:
+                after = named.group(1)
+            else:
+                # The same run by another path to the guard's own cli.py: from inside its
+                # folder, after a `cd` into it, or through a link.
+                named = next((match for match in _CLI_NAMED_ANY.finditer(segment) if owns
+                              and _runs_own_file(match.group("path"), text, cwd, owns, loose)), None)
+                if named is None:
+                    continue
+                after = named.group("next")
+            if _SHELL_QUOTING.sub("", after or "") not in _CLI_WORDS_AFTER:
+                return True
+    return False
+
+
+# A mode verb that turns the guard down, named inside a compound command.
+_MODE_DOWN_HINT = re.compile(r"cli\.py\s+(?:warn|off|mode)(?![\w.\-])")
+
+
+# Characters that end a command word before the path glued to them (`x;./cli.py`,
+# `(cli.py`, `F=cli.py`), and those that make a path one the text does not show (a
+# control character among them: bash drops a NUL that zsh keeps).
+_PATH_LEAD = re.compile(r"\A.*[;|&(<>=]", re.DOTALL)  # from the start only: one pass
+_PATH_UNKNOWN = re.compile(r"[$`~*?\[\]{})\x00-\x08\x0b-\x1f\x7f]")
+# A directory change on the line: the shell's own, `env -C`/`--chdir`, and the `-C`,
+# `--directory` and `--cwd` of the tools that run something from another folder.
+_CHANGES_DIRECTORY = re.compile(r"(?:^|[\s;&|(`])(?:cd|pushd|popd|chdir)(?![\w.\-])"
+                                r"|--directory|--cwd|--chdir|\s-C(?!-)")
+
+
+# `cd <folder>` with the folder a plain literal word: no quote, expansion, glob or escape.
+_ONE_PLAIN_CD = re.compile(r"(?:^|[\s;&|(])cd[ \t]+([A-Za-z0-9_./@+,:-]+)(?=[\s;&|)]|$)")
+
+
+def _same_file(path: str, own: str) -> bool:
+    """`path` is `own`, links followed. A path that cannot be resolved or compared may be:
+    every caller asks about a path that is already a candidate."""
+    try:
+        if os.path.realpath(path) == own:
+            return True
+        if not os.path.exists(own):
+            return False  # this guard's file is not there (a project without its copy)
+        return os.path.exists(path) and os.path.samefile(path, own)
+    except (OSError, ValueError):
+        return True
+
+
+_ARCHIVES = (".zip", ".pyz", ".egg", ".whl")
+
+
+def _holds_guard_store(folder: str) -> bool:
+    """`folder` holds a copy of the guard's `store.py` (the module every guard file uses)."""
+    sibling = os.path.join(folder, "store.py")
+    if not os.path.isfile(sibling):
+        return False
+    with open(sibling, "rb") as handle:
+        return b"CLI_SUFFIX" in handle.read(1 << 20)
+
+
+def _guard_copy(path: str, owns, on_error=False) -> bool:
+    """`path` is a copy of the guard: a file with the bytes of one of `owns`; a Python file
+    beside a copy of the guard's `store.py` (a copied folder runs as the guard, `--root` or
+    CLAUDE_PROJECT_DIR naming the project it writes to); a folder that holds that copy; or
+    an archive that holds it (Python imports from a zip on `PYTHONPATH`). `on_error` is the
+    answer when the file system cannot be read."""
+    try:
+        if os.path.isdir(path):
+            return _holds_guard_store(path)
+        if not os.path.isfile(path):
+            return False
+        lowered = path.lower()
+        if lowered.endswith(_ARCHIVES):
+            with zipfile.ZipFile(path) as archive:
+                return any(os.path.basename(info.filename) == "store.py" and info.file_size < (1 << 20)
+                           and b"CLI_SUFFIX" in archive.read(info) for info in archive.infolist())
+        size = os.path.getsize(path)
+        for own in owns:
+            if os.path.isfile(own) and os.path.getsize(own) == size:
+                with open(path, "rb") as mine, open(own, "rb") as theirs:
+                    if mine.read() == theirs.read():
+                        return True
+        if lowered.endswith(".py"):
+            return _holds_guard_store(os.path.dirname(path) or ".")
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
+        return on_error
+    return False
+
+
+def _is_own(path: str, owns) -> bool:
+    """A candidate path is one of `owns`, a link to it or a copy; an error reading it fails closed."""
+    return any(_same_file(path, own) for own in owns) or _guard_copy(path, owns, on_error=True)
+
+
+def _within(path: str, folder: str) -> bool:
+    """`path` is `folder` or inside it, links followed, in any letter case."""
+    try:
+        path, folder = os.path.realpath(path).casefold(), os.path.realpath(folder).casefold()
+        return os.path.commonpath([path, folder]) == folder
+    except ValueError:
+        return False
+
+
+def _own_clis(root, plugin) -> tuple:
+    """This guard's own cli.py files, links resolved: the running copy's and, in a file
+    install, the project's own (`root/.claude/hooks/package_guard/cli.py`)."""
+    owns = [os.path.realpath(store.own_cli())]
+    if not plugin and root is not None:
+        project = os.path.realpath(os.path.join(str(root), store.CLI_SUFFIX))
+        if project not in owns:
+            owns.append(project)
+    return tuple(owns)
+
+
+def _may_be_own_cli(word: str, text: str, cwd, owns=None, strict=False, literal=False) -> bool:
+    """`word`, a path in the command `text` (by default one ending in `cli.py`), may be
+    one of `owns` (by default this guard's own cli.py). False only when the text shows it
+    is another file: a literal path that is not one of them, on a line that does not name
+    the guard's folder. Anything the text does not settle (an expansion, `~`, a glob, a
+    relative path beside a directory change that names the folder, a shell started inside
+    the guard's folder) may be. `strict`: only a path the text settles, and that the file
+    system shows is one of `owns` (a link or a copy of it), counts. `literal`: `word` is
+    whole (a Python string, a module's file), not a shell word a quote may have cut."""
+    owns = tuple(owns) if owns else (os.path.realpath(store.own_cli()),)
+    folders = tuple(dict.fromkeys(os.path.dirname(own) for own in owns))
+    lowered = text.lower()
+    if not strict:
+        if any(folder.lower() in lowered for folder in folders) or "claude_plugin_root" in lowered:
+            return True
+        plugin_root = os.environ.get("CLAUDE_PLUGIN_ROOT")
+        if plugin_root and plugin_root.rstrip("/").lower() in lowered:
+            return True
+        # A line continuation, `=`, or a quote on the line can hide part of a path from the
+        # word read here (`gua\<newline>rd/cli.py`, `"a b/../x/cli.py"`). A bare `cli.py`
+        # in quoted prose ('fix the cli.py mode flag') is no path at all.
+        if "\\\n" in text or ("=" in word and not literal):
+            return True
+    path = word if literal else _PATH_LEAD.sub("", word)
+    if _PATH_UNKNOWN.search(path) or "\\" in path:
+        return not strict
+    before = text[:max(text.find(word), 0)]
+    if (not strict and not literal and "/" in path
+            and (before.count('"') % 2 or before.count("'") % 2)):
+        return True  # the word starts inside a quote: the path began before the space
+    if os.path.isabs(path):
+        return _is_own(path, owns)
+    base = os.path.realpath(str(cwd)) if cwd else os.getcwd()
+    if not strict and any(_within(base, folder) for folder in folders):
+        return True  # the shell is already inside the guard's folder
+    if _is_own(os.path.join(base, path), owns):
+        return True
+    # A relative path beside a directory change. The folder can be reached without
+    # spelling it (`cd pack*`, `cd "$D"`, `cd -`, `cd link/..`), so the text settles it
+    # only for one `cd` to a plain literal folder, from which the path is then resolved.
+    changes = _CHANGES_DIRECTORY.findall(text)
+    if not changes:
+        return False
+    target = _ONE_PLAIN_CD.search(text)
+    if len(changes) != 1 or target is None:
+        return not strict
+    target = target.group(1)
+    if (target.startswith("-") or ".." in target.split("/")
+            or (os.environ.get("CDPATH") and not target.startswith(("/", "./")))):
+        return not strict
+    landed = os.path.realpath(os.path.join(base, target))
+    if not strict and any(_within(landed, folder) for folder in folders):
+        return True
+    return _is_own(os.path.join(landed, path), owns)
+
+
+def _runs_own_file(word: str, text: str, cwd, owns, loose=False) -> bool:
+    """A file the line runs by a path with no verb readable after it (`xargs python3
+    cli.py`, `sh pg ...`) is one of `owns`: the file system shows it, or the line reaches
+    the guard (`loose`, `_reaches_guard`) and the path may lead there. Never looser, which
+    would refuse `python $D/cli.py build` in every project a plugin gates."""
+    if _may_be_own_cli(word, text, cwd, owns, strict=True):
+        return True
+    path = _PATH_LEAD.sub("", word)
+    return (loose and not _PATH_UNKNOWN.search(path)
+            and _may_be_own_cli(word, text.replace("\\\n", " "), cwd, owns))
+
+
+class _Reach(NamedTuple):
+    """How a line reaches the guard's CLI outside the printed form: `how` is "named" (a
+    path holding `package_guard/cli.py`, or in a plugin a `cli.py` that may be its own),
+    "path" (another path to it: relative, after a directory change, a link or a copy),
+    "module" (`-m`) or "inline" (Python code that loads the guard's modules); `verb` and
+    `after` are the subcommand and the words after it, when the line shows them."""
+    how: str
+    verb: str | None
+    after: tuple
+
+
+def _words_after(text: str, end: int) -> tuple:
+    """The plain words after position `end`, up to the end of that command."""
+    rest = re.split(r"&&|\|\||[;|&\n()`<>]", text[end:], maxsplit=1)[0]
+    return tuple(rest.split())
+
+
+@functools.lru_cache(maxsize=8)
+def _module_names(folder: str) -> frozenset:
+    """The names the guard's own modules are imported by (`cli`, `store`, ...)."""
+    try:
+        names = {name[:-3] for name in os.listdir(folder) if name.endswith(".py")}
+    except OSError:
+        names = set()
+    return frozenset(names | {"cli", "store"})
+
+
+def _search_dirs(text: str, inline: bool) -> list:
+    """Where Python looks for a module beside the working directory: the `PYTHONPATH`
+    entries the line sets (and the one this hook was started with), and for code on the
+    line the folders it adds to `sys.path`. None stands for an entry the text does not
+    show."""
+    dirs = []
+    stripped = _SHELL_QUOTING.sub("", text)
+    sets = list(_PYTHONPATH_SET.finditer(stripped))
+    for match in sets:
+        dirs += match.group("value").split(os.pathsep)
+    if stripped.count("PYTHONPATH") > len(sets):
+        dirs.append(None)  # `export PYTHONPATH`, `${PYTHONPATH}`, ...: not read here
+    dirs += [entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]
+    if inline:
+        added = list(_SYS_PATH_ADD.finditer(text))
+        dirs += [match.group("entry") for match in added]
+        if len(re.findall(r"\bsys\.path\b", text)) > len(added):
+            dirs.append(None)  # `sys.path[:0] = ...`, a folder built at run time
+    return [None if entry is not None and (_PATH_UNKNOWN.search(entry) or "\\" in entry)
+            else entry for entry in dirs if entry != ""]
+
+
+def _module_may_be_own(module: str, text: str, cwd, owns, inline=False, loose=False) -> bool:
+    """`module`, imported or run with `-m`, may be one of the guard's own modules. A name
+    that holds `package_guard` is; a guard module's name (`cli`, `store`) is when it may
+    resolve into the guard's folder (`_may_be_own_cli`) from the working directory, a
+    directory change, or a search folder; any other name only when the file system shows
+    it is a link to or a copy of the guard's CLI.
+
+    Only on a line that reaches the guard (`loose`, `_reaches_guard`) does "may be" count;
+    elsewhere the file system must show it. Otherwise `cd "$X" && python3 -c "from app
+    import cli"` or `PYTHONPATH=$PWD python -m cli on` would be refused in every project."""
+    parts = module.split(".")
+    if "package_guard" in (part.lower() for part in parts):
+        return True
+    folders = tuple(dict.fromkeys(os.path.dirname(own) for own in owns))
+    last = parts[-1]
+    guard_module = any(last in _module_names(folder) for folder in folders)
+    if inline and not guard_module:
+        return False
+    loose = guard_module and loose
+    files = (tuple(os.path.join(folder, last + ".py") for folder in folders)
+             if guard_module else owns)
+    relative = "/".join(parts) + ".py"
+    for entry in [""] + _search_dirs(text, inline):
+        if entry is None:
+            if loose:
+                return True
+            continue
+        word = os.path.join(entry, relative) if entry else relative
+        if _may_be_own_cli(word, text, cwd, files, strict=not loose, literal=True):
+            return True
+    return False
+
+
+def _inline_reach(text: str, cwd, owns, loose=False) -> bool:
+    """Python code on the line loads one of the guard's own modules, or one of its files,
+    from where they may be the guard's (`_module_may_be_own`)."""
+    for variant in (text, _SHELL_QUOTING.sub("", text)):
+        if not _PYTHON_WORD.search(variant):
+            continue
+        modules = [match.group("module") for match in _IMPORT_CALL.finditer(text)]
+        for match in _IMPORT_FROM.finditer(variant):
+            modules.append(match.group("module"))
+            modules += [f"{match.group('module')}.{name.split()[0]}"
+                        for name in match.group("names").split(",") if name.split()]
+        for match in _IMPORT_PLAIN.finditer(variant):
+            modules += [name.split()[0] for name in match.group("names").split(",") if name.split()]
+        if any(_module_may_be_own(module, text, cwd, owns, inline=True, loose=loose)
+               for module in modules):
+            return True
+        if _FILE_LOADERS.search(text):
+            # `runpy.run_path('cli.py')`, `exec(open('…/store.py').read())`: a guard module's
+            # file that may be the guard's, or any file that is a link to or copy of its CLI.
+            folders = tuple(dict.fromkeys(os.path.dirname(own) for own in owns))
+            for match in _PY_FILE_LITERAL.finditer(text):
+                path = match.group("path")
+                stem = os.path.basename(path)[:-3].lower()
+                if any(stem in _module_names(folder) for folder in folders):
+                    files = tuple(os.path.join(folder, stem + ".py") for folder in folders)
+                    if _may_be_own_cli(path, text, cwd, files, strict=not loose, literal=True):
+                        return True
+                elif _may_be_own_cli(path, text, cwd, owns, strict=True, literal=True):
+                    return True
+    return False
+
+
+def _names_cli_verb(command: str, plugin: bool, cwd=None, root=None, loose=None) -> _Reach | None:
+    """How the command reaches a state-changing guard CLI verb outside the printed form,
+    read as written and again with the shell's quoting removed, or None. Text only: a
+    verb built from a variable is out of reach, as for every hint here. A file install
+    refuses every `package_guard/cli.py` with such a verb, and a plugin every `cli.py` that
+    may be its own (`_may_be_own_cli`), as before. Any other `cli.py`, a module run with
+    `-m`, a link and code on the line count when the file system shows they are the
+    guard's, or, on a line that reaches the guard (`_reaches_guard`; `loose`), when they
+    may be: so another project's `cli.py approve`, `cd -`, `$PWD` and line continuations
+    are left alone. In a file install, `cwd` defaults to the project root."""
+    texts = (command, _SHELL_QUOTING.sub("", command))
+    owns = _own_clis(root, plugin)
+    if not plugin:
+        cwd = cwd or root
+        for text in texts:
+            match = _GUARD_CLI_HINT.search(text)
+            if match:
+                return _Reach("named", match.group("verb"), _words_after(text, match.end("verb")))
+    if loose is None:
+        loose = _reaches_guard(command, cwd, root, plugin) is not None
+    path_hint, module_hint, word_hint = (
+        (_PLUGIN_CLI_HINT, _PLUGIN_MODULE_CLI_HINT, _PLUGIN_WORD_CLI_HINT) if plugin
+        else (_PROJECT_CLI_HINT, _MODULE_CLI_HINT, _WORD_CLI_HINT))
+    for text in texts:
+        for match in path_hint.finditer(text):
+            # A plugin keeps the reading it shipped with, so no project it gates is refused
+            # anything it was not refused before.
+            if _may_be_own_cli(match.group("path") + "cli.py", text, cwd, owns,
+                               strict=not (plugin or loose)):
+                verb = match.group("verb").split()[0]
+                return _Reach("named" if plugin else "path", verb,
+                              _words_after(text, match.start("verb") + len(verb)))
+        for match in module_hint.finditer(text):
+            if _module_may_be_own(match.group("module"), text, cwd, owns, loose=loose):
+                verb = match.group("verb").split()[0]
+                return _Reach("module", verb, _words_after(text, match.start("verb") + len(verb)))
+        for match in word_hint.finditer(text):
+            path = match.group("path")
+            if (not path.lower().endswith("cli.py") and not path.startswith("-")
+                    and _may_be_own_cli(path, text, cwd, owns, strict=True)):
+                verb = match.group("verb").split()[0]
+                return _Reach("path", verb, _words_after(text, match.start("verb") + len(verb)))
+    if _inline_reach(command, cwd, owns, loose):
+        return _Reach("inline", None, ())
+    return None
+
+
+_REACH_HOW = {
+    "path": "by a path other than the one Package Guard prints (a relative path, a directory "
+            "change into its folder, a link or a copy of it)",
+    "module": "as a Python module (`-m`)",
+}
+
+
+def _reach_tail(reach: _Reach) -> list:
+    """The words after the verb, quotes removed and without `--root X` (the printed form
+    adds its own)."""
+    words = [_SHELL_QUOTING.sub("", word) for word in reach.after]
+    if "--root" in words:
+        at = words.index("--root")
+        words = words[:at] + words[at + 2:]
+    return words
+
+
+def _reach_decision(reach: _Reach, root, transcript_path=None) -> dict:
+    """The refusal for a `_Reach` other than "named". A form that is the person's alone
+    (`env dev`, `git-owners add`) keeps its own refusal, so the agent is never told to
+    run it by itself instead; the hook's decisions for these verbs only read."""
+    tail = _reach_tail(reach)
+    if (reach.how != "inline" and reach.verb in _RAW_TAIL_VERBS
+            and not any(_PATH_UNKNOWN.search(word) for word in tail)):
+        own = _handle_cli((reach.verb, tail), root, transcript_path)
+        if own["hookSpecificOutput"]["permissionDecision"] == "deny":
+            return own
+    return _decision("deny", _reach_refusal(reach, root))
+
+
+def _reach_refusal(reach: _Reach, root) -> str:
+    """The refusal for a `_Reach` other than "named": what was wrong, and the exact command
+    to run instead, with the subcommand and review ids the line shows."""
+    if reach.how == "inline" or reach.verb is None:
+        return ("PACKAGE_GUARD_UNSUPPORTED: this Python code loads Package Guard's own CLI or "
+                "modules from its folder. Package Guard cannot read what such code does, and it "
+                "could change what Package Guard allows with no permission prompt.\n"
+                "- To read Package Guard's files, use the Read tool, or `cat`, `grep` or `jq` with "
+                f"their path from the project root ({root}), with no interpreter.\n"
+                "- To run its CLI, run it as its own command, exactly as:\n  "
+                f"{store.cli_command(root, '<subcommand>', '...').rstrip()}\n"
+                f"- {_OWN_PROGRAM}")
+    words = _reach_tail(reach)
+    if reach.verb in ("approve", "decline", "undecline", "revoke"):
+        ids = [word for word in words if _REVIEW_ID_TOKEN.match(word)]
+        args = " ".join(dict.fromkeys(ids)) or "<review-id> ..."
+    elif reach.verb in ("reconcile", "audit"):
+        args = ""
+    elif any(_PATH_UNKNOWN.search(word) for word in words):
+        args = "..."
+    else:
+        args = shlex.join(words)
+    return (f"PACKAGE_GUARD_UNSUPPORTED: this runs Package Guard's own CLI {_REACH_HOW[reach.how]}, "
+            "where Package Guard cannot show the user its permission prompt first. Run it as its "
+            "own command, with nothing before or after it, exactly as:\n  "
+            f"{store.cli_command(root, reach.verb, args).rstrip()}\n"
+            f"{_OWN_PROGRAM}")
+
+
+# ---------------------------------------------------------------------------
+# The line rule: a line that may run code and reaches the guard's files is refused
+#
+# Reading each spelling of the guard's CLI does not converge: `from store import *`,
+# `import(`, `__import__("cli")`, `run_module(mod_name=...)`, `pkgutil.resolve_name`,
+# `-m cli $V`, `$(echo approve)`, globs, `C=<path>; python3 $C`, `find -exec`, `for f in`,
+# `cat cli.py | python3 -`, `CDPATH=... cd`. So a Bash line is refused, whatever it spells,
+# when it may run code (`_runs_code`) and reaches the guard's code or state
+# (`_reaches_guard`): the shell is, or the line changes, into one of their folders, or the
+# line's text names one of them. The precise readings above stay, for lines that reach
+# the guard only through the file system (a link, a copy) and to choose the message.
+# ---------------------------------------------------------------------------
+
+# Command words that run a program, a script or code given to them, or run another
+# command. Python, PyPy and GraalPy by any version suffix are matched by pattern.
+_RUNNERS = frozenset({
+    "py", "uv", "uvx", "sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "csh", "tcsh",
+    "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua", "tclsh", "osascript",
+    "eval", "source", ".", "exec", "xargs", "env", "parallel", "command", "builtin", "nohup",
+    "timeout", "watch", "sudo", "doas", "time", "nice", "ionice", "stdbuf", "script", "expect",
+    "setsid", "unbuffer", "chroot"})
+_PYTHON_HEAD = re.compile(r"(?:python|pypy|graalpy|jython)[\w.-]*", re.IGNORECASE)
+_FIND_RUNS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+# Interpreters that take code on the line (`-c`, `-e`) or on standard input.
+_INLINE_FLAGS = re.compile(r"-[A-Za-z]*[ce]\Z|-\Z")
+_OWN_PROGRAM = ("If this is your project's own program, not Package Guard's, run it from the "
+                "project root by its path, in one command, with no Package Guard path or folder on "
+                "the line.")
+# Wrappers that run another command: they hand no code of their own to an interpreter.
+_WRAPPERS = frozenset({"xargs", "env", "exec", "command", "builtin", "nohup", "time", "timeout",
+                       "watch", "sudo", "doas", "nice", "ionice", "stdbuf", "setsid", "unbuffer",
+                       "chroot", "parallel"})
+
+
+@functools.lru_cache(maxsize=16)
+def _lexed(command: str):
+    """`shell.segment(command)`, read once per command for the line rule's checks, which
+    only read the segments."""
+    return pg_shell.segment(command)
+
+
+def _is_runner(name: str) -> bool:
+    return name in _RUNNERS or bool(_PYTHON_HEAD.fullmatch(name))
+
+
+def _runs_code(command: str, depth: int = 0) -> bool:
+    """The line may run a program or code: a command word that runs one (`_RUNNERS`, any
+    Python), `find` with `-exec`, a path run directly, a command word built at run time, or
+    a substitution that runs one. A line the lexer cannot read may. `grep -rn python`,
+    `git`, `ssh host '...'` and `docker compose run web python ...` do not run code here."""
+    segments, lexed = _lexed(command)
+    if not lexed or depth > 4:
+        return True
+    for segment in segments:
+        for inner in segment.substitutions:
+            if inner is None or _runs_code(inner, depth + 1):
+                return True
+        _assignments, words = pg_shell.strip_assignments(segment.words)
+        words = pg_shell.strip_keywords(words)
+        if not words:
+            continue
+        head = words[0]
+        if head.dynamic:
+            return True
+        name = os.path.basename(_SHELL_QUOTING.sub("", head.text))
+        if _is_runner(name):
+            return True
+        if name == "find" and _find_runs(words):
+            return True
+        if "/" in head.text and name not in pg_parser.verbs.READ_ONLY_HEADS:
+            return True
+    return False
+
+
+def _find_runs(words) -> bool:
+    """`find ... -exec <program>` (or `-execdir`, `-ok`) with a program that is not a reader:
+    `find . -exec grep -l x {} \\;` only reads."""
+    for index, word in enumerate(words[1:], start=1):
+        if word.text in _FIND_RUNS:
+            program = words[index + 1] if index + 1 < len(words) else None
+            if program is None or program.dynamic:
+                return True
+            name = os.path.basename(_SHELL_QUOTING.sub("", program.text))
+            if name not in pg_parser.verbs.READ_ONLY_HEADS:
+                return True
+    return False
+
+
+def _guard_places(root, plugin) -> tuple:
+    """(code folders, state folders, the project's `.claude`): where the guard's files are.
+    In a plugin the code folder is the guard's own `guard/package_guard`; the plugin's
+    other folders (skills, scripts) are not the guard's, but its launcher files are
+    (`_guard_files`)."""
+    code = [os.path.dirname(own) for own in _own_clis(root, plugin)]
+    home = Path.home()
+    state = [os.path.realpath(str(home / ".config" / "package-guard")),
+             os.path.realpath(str(store.approvals_dir().parent))]
+    near = []
+    if root is not None:
+        state.insert(0, os.path.realpath(os.path.join(str(root), ".claude", "package-guard")))
+        near.append(os.path.realpath(os.path.join(str(root), ".claude")))
+    return tuple(dict.fromkeys(code)), tuple(dict.fromkeys(state)), tuple(near)
+
+
+def _guard_files(plugin) -> tuple:
+    """The plugin's own files outside its guard folder that run the guard."""
+    plugin_root = store.plugin_root() if plugin else None
+    if not plugin_root:
+        return ()
+    return (os.path.join(plugin_root, "scripts", "pg-run"), os.path.join(plugin_root, "install.py"))
+
+
+# Options that run a command from another folder: `env -C dir`, `env --chdir=dir`,
+# `uv run --directory dir`, `bun --cwd dir`.
+_RUN_IN_FOLDER = frozenset({"--chdir", "--directory", "--cwd"})
+
+
+def _cdpath(text: str) -> list:
+    """The CDPATH entries the line sets, and the one this hook was started with."""
+    entries = []
+    for match in re.finditer(r"(?:^|[\s;&|(])(?:export[ \t]+)?CDPATH=([^\s;&|()]*)", text):
+        entries += match.group(1).split(os.pathsep)
+    entries += os.environ.get("CDPATH", "").split(os.pathsep)
+    return [entry for entry in entries if entry]
+
+
+def _landings(command: str, cwd) -> list:
+    """Every folder the line may run something in after a directory change, links resolved:
+    each `cd`/`pushd`/`chdir` to a literal folder, read from the one before (and through
+    CDPATH), and the folder of `env -C`, `--chdir`, `--directory` or `--cwd`. A change the
+    text does not settle (`cd "$X"`, `cd -`, `popd`) is not followed: what it reaches is
+    the business of the text checks."""
+    segments, lexed = _lexed(command)
+    if not lexed:
+        return []
+    cdpath = _cdpath(_SHELL_QUOTING.sub("", command))
+    current = os.path.realpath(str(cwd)) if cwd else None
+    found = []
+
+    def resolve(target, base, through_cdpath):
+        if target.startswith("~"):
+            target = os.path.expanduser(target)
+        if os.path.isabs(target):
+            return [os.path.realpath(target)]
+        bases = []
+        if through_cdpath and not target.startswith(("./", "../")) and target not in (".", ".."):
+            bases += [entry if os.path.isabs(entry) else os.path.join(base or "", entry)
+                      for entry in cdpath]
+        bases.append(base)
+        return [os.path.realpath(os.path.join(where, target)) for where in bases if where]
+
+    for segment in segments:
+        _assignments, words = pg_shell.strip_assignments(segment.words)
+        words = pg_shell.strip_keywords(words)
+        if not words:
+            continue
+        name = os.path.basename(words[0].text)
+        if name in pg_parser.verbs.CD_COMMANDS:
+            operands = [w for w in words[1:] if not w.text.startswith("-") or w.text == "-"]
+            if operands and operands[0].dynamic and _GLOB_ONLY.fullmatch(operands[0].text):
+                places = _glob_paths(operands[0].text, current)
+                found += places
+                current = places[0] if len(places) == 1 else None
+                continue
+            if name == "popd" or (operands and (operands[0].dynamic or operands[0].text == "-")):
+                current = None
+                continue
+            target = operands[0].text if operands else str(Path.home())
+            places = resolve(target, current, True)
+            found += places
+            current = next((p for p in places if os.path.isdir(p)), places[-1] if places else None)
+            continue
+        for index, word in enumerate(words[1:], start=1):
+            option, _sep, value = word.text.partition("=")
+            folder = None
+            if option in _RUN_IN_FOLDER:
+                folder = value or (words[index + 1].text if index + 1 < len(words) else None)
+            elif name == "env" and word.text.startswith("-C"):
+                folder = word.text[2:] or (words[index + 1].text if index + 1 < len(words) else None)
+            if folder and not pg_shell.is_dynamic(folder):
+                found += resolve(folder, current, False)
+    return found
+
+
+def _within_any(path, folders) -> bool:
+    return any(_within(path, folder) for folder in folders)
+
+
+# A word that may expand to a guard location from where the line runs: `.claude` or
+# `package-guard` with a glob, a variable or a substitution in it.
+_EXPANDS = re.compile(r"[$`*?\[{]")
+_ASSIGNED = re.compile(r"(?:^|[\s;&|(])([A-Za-z_]\w*)=(\S*)")
+
+
+def _set_to_claude_and_used(text: str) -> str | None:
+    """A variable the line sets to a `.claude` path and then expands."""
+    for match in _ASSIGNED.finditer(text):
+        if ".claude" in match.group(2).lower() and re.search(
+                r"\$\{?" + re.escape(match.group(1)) + r"\b", text):
+            return match.group(1)
+    return None
+
+
+def _reaches_guard(command: str, cwd, root, plugin):
+    """Why the line reaches Package Guard's own code or state, or None.
+
+    Only the guard's own folders count: its code folder and its state folders, never the
+    rest of `.claude`, another plugin or skill, or a folder that merely has `package_guard`
+    in its name. The line reaches them when the shell is in one, or a directory change on
+    the line lands in one; a literal path on it resolves into one (links followed, from
+    the working directory and every folder the line changes into), or is a copy of the
+    guard; a glob on it matches one; a path built at run time has a literal part that
+    leads into one; `find -exec` searches a folder that holds one; a `PYTHONPATH` entry
+    is the folder that holds the code; or code on the line holds a string that is the
+    start of a path into one. `$HOME`, `~` and `$CLAUDE_PROJECT_DIR` are read as their
+    values, and in a plugin `$CLAUDE_PLUGIN_ROOT` too."""
+    code, state, _near = _guard_places(root, plugin)
+    folders = code + state
+    files = _guard_files(plugin)
+    base = cwd or (None if plugin else root)
+    if base and _within_any(base, folders):
+        return "the working directory is inside Package Guard's folders"
+    landings = _landings(command, base)
+    for place in landings:
+        if _within_any(place, folders):
+            return "the line changes directory into Package Guard's folders"
+    if _finds_and_runs_in(command, base, folders):
+        return "`find` runs a program on what it finds in a folder that holds Package Guard's"
+    text = command.replace("\\\n", "")
+    tokens = _line_words(command)
+    bases = [where for where in [base] + landings if where]
+    anchors = {os.path.realpath(str(where)) for where in bases} | {os.path.realpath(str(Path.home()))}
+    if root is not None:
+        anchors.add(os.path.realpath(str(root)))
+    plugin_root = store.plugin_root() if plugin else None
+    if plugin_root:
+        anchors.add(plugin_root)
+    owns = _own_clis(root, plugin)
+    parents = tuple(os.path.dirname(folder) for folder in code)
+    checked = 0
+    for token in tokens[:4096]:
+        name, sep, value = token.partition("=")
+        if not sep or not re.fullmatch(r"[A-Za-z_]\w*", name):
+            name, value = "", token
+        for part in value.split(os.pathsep) if name else [value]:
+            # A word with no `/`, `.`, `~` or glob in it is a name, not a path (a link with
+            # a bare name is the precise readings' business): `w12`, `echo`, `approve`.
+            if not part or len(part) > 4096 or not _MAY_BE_PATH.search(part) or checked > 512:
+                continue
+            checked += 1
+            expanded = _expand_known(part, root, plugin)
+            # In a plugin, its root followed by a path the text does not show may be the guard.
+            if (plugin_root and expanded.startswith(plugin_root + os.sep)
+                    and _UNSETTLED.search(expanded[len(plugin_root):])):
+                return f"`{part[:60]}` may be Package Guard's own folder in this plugin"
+            why = _path_reaches(expanded, bases, folders, files, owns, anchors,
+                                parents if name in _SEARCH_PATHS else ())
+            if why:
+                return why
+    code_text = " ".join(_inline_code_texts(command))
+    if code_text:
+        looked = 0
+        for token in _CODE_TOKENS.split(_SHELL_QUOTING.sub("", code_text.replace("\\\n", ""))):
+            if not token or len(token) > 4096 or not ("/" in token or ".claude" in token.lower()
+                                                      or token.startswith("~")):
+                continue
+            looked += 1
+            if looked > 512:
+                break
+            if _leads_into(_expand_known(token, root, plugin), bases, folders, anchors):
+                return f"code on the line names `{token[:60]}`, which leads into Package Guard's folders"
+    return None
+
+
+# Words of a line, with quotes removed: the shell's separators and a substitution's brackets
+# end a word, so `$(echo .claude/hooks/package_guard)` shows the path inside.
+_PATH_TOKENS = re.compile(r"[\s;&|()<>`]+")
+# The same for code on the line, where commas, `+`, brackets and `=` separate strings too.
+_CODE_TOKENS = re.compile(r"[\s;&|()<>`,+\[\]{}=:]+")
+# Variables that name the folders Python imports from: the folder that holds the guard's
+# code counts there (`PYTHONPATH=.claude/hooks python3 -m package_guard.cli`).
+_SEARCH_PATHS = frozenset({"PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE"})
+_MAY_BE_PATH = re.compile(r"[/.~*?\[]")
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_UNSETTLED = re.compile(r"[$`*?\[{]")
+_GLOB_ONLY = re.compile(r"[^$`{}]*[*?\[][^$`{}]*")
+_KNOWN = re.compile(r"\$(?:\{(HOME|CLAUDE_PROJECT_DIR|CLAUDE_PLUGIN_ROOT)\}|(HOME|CLAUDE_PROJECT_DIR|CLAUDE_PLUGIN_ROOT)"
+                    r"(?![A-Za-z0-9_]))")
+
+
+def _line_words(command: str, depth: int = 0) -> list:
+    """The words the line runs with, quotes removed: each command's words, its redirection
+    targets and, read the same way, the text of each substitution. A heredoc body is data
+    and not among them (code handed to an interpreter is read by `_inline_code_texts`). A
+    line the lexer cannot read is split on the shell's separators."""
+    segments, lexed = _lexed(command)
+    if not lexed or depth > 4:
+        return [token for token in _PATH_TOKENS.split(_SHELL_QUOTING.sub("", command.replace("\\\n", "")))
+                if token]
+    words = []
+    for segment in segments:
+        for word in segment.words:
+            words += [token for token in _PATH_TOKENS.split(_SHELL_QUOTING.sub("", word.text)) if token]
+        words += [_SHELL_QUOTING.sub("", target.text) for _op, target in segment.redirects if target.text]
+        for inner in segment.substitutions:
+            if inner:
+                words += _line_words(inner, depth + 1)
+    return words
+
+
+def _expand_known(word: str, root, plugin) -> str:
+    """`word` with `~`, `$HOME`, `$CLAUDE_PROJECT_DIR` and, in a plugin, `$CLAUDE_PLUGIN_ROOT`
+    read as their values; any other variable stays."""
+    values = {"HOME": str(Path.home())}
+    if root is not None:
+        values["CLAUDE_PROJECT_DIR"] = os.path.realpath(str(root))
+    plugin_root = store.plugin_root() if plugin else None
+    if plugin_root:
+        values["CLAUDE_PLUGIN_ROOT"] = plugin_root
+    if word == "~" or word.startswith("~/"):
+        word = values["HOME"] + word[1:]
+    return _KNOWN.sub(lambda m: values.get(m.group(1) or m.group(2), m.group(0)), word)
+
+
+def _resolved(word: str, bases) -> list:
+    if os.path.isabs(word):
+        return [word]
+    return [os.path.join(str(where), word) for where in bases]
+
+
+def _path_reaches(word, bases, folders, files, owns, anchors, parents=()):
+    """Why `word`, one word of the line, reaches the guard's folders, or None."""
+    # bash drops a NUL that zsh keeps, and other control characters hide a path the same
+    # way: the word is read without them too.
+    plain = _CONTROL_CHARACTERS.sub("", word)
+    if plain != word:
+        found = _path_reaches(plain, bases, folders, files, owns, anchors, parents)
+        if found:
+            return found
+        word = plain
+    if "`" in word or "$" in word or "{" in word:
+        return f"`{word[:60]}` may expand into Package Guard's folders" if _leads_into(
+            word, bases, folders, anchors, partial=True) else None
+    if _GLOB_ONLY.fullmatch(word):
+        candidates = [path for where in bases or [None] for path in _glob_paths(word, where)]
+    else:
+        candidates = _resolved(word, bases)
+        if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", word):
+            candidates += _resolved(word.replace(".", "/") + ".py", bases)  # a dotted module
+    for path in candidates[:512]:
+        try:
+            resolved = os.path.realpath(path)
+        except (OSError, ValueError):
+            continue
+        if (_within_any(resolved, folders) or any(_same_file(resolved, f) for f in files if os.path.exists(f))
+                or resolved in parents or _guard_copy(path, owns)):
+            return f"`{word[:60]}` is, links followed, Package Guard's"
+    return None
+
+
+def _glob_paths(pattern: str, base) -> list:
+    """What a glob matches from `base`, at most 512 paths."""
+    full = pattern if os.path.isabs(pattern) or not base else os.path.join(str(base), pattern)
+    found = []
+    try:
+        for path in glob.iglob(full):
+            found.append(os.path.realpath(path))
+            if len(found) >= 512:
+                break
+    except (OSError, ValueError, RecursionError):
+        return []
+    return found
+
+
+def _leads_into(word: str, bases, folders, anchors, partial=False) -> bool:
+    """The literal start of `word` is the start of a path into one of `folders`, strictly
+    inside the project, home or plugin it is read from: `.claude/hooks/$X` leads into the
+    guard's code, `.claude/package-` into its state; `.claude/settings.json`, `$APP/x`,
+    `./$X`, `../$X` and `/Users/$USER/x` lead nowhere."""
+    literal = re.split(r"[$`*?\[{]", word, maxsplit=1)[0] if partial else word
+    if not literal or literal in (".", "./", "/", "~"):
+        return False
+    whole = literal.endswith("/")  # the next component starts after it
+    for start in _resolved(literal, bases):
+        start = os.path.normpath(start)
+        head, tail = os.path.split(start)
+        try:
+            start = os.path.realpath(start) if whole or os.path.exists(start) else os.path.join(
+                os.path.realpath(head), tail)
+        except (OSError, ValueError):
+            continue
+        if not any(start != anchor and _within(start, anchor) for anchor in anchors):
+            continue
+        folded = start.casefold()
+        for folder in folders:
+            target = folder.casefold()
+            if (target == folded or target.startswith(folded + os.sep) or folded.startswith(target + os.sep)
+                    or (not whole and target.startswith(folded))):
+                return True
+    return False
+
+def _finds_and_runs_in(command: str, base, folders, depth: int = 0) -> bool:
+    """`find <folder> ...` whose finds are run, where the folder searched holds, or is
+    inside, one of `folders`: `find -exec <program>`, a `find` inside a substitution
+    (`python3 $(find . -name cli.py)`), or one piped into `xargs` or another runner."""
+    segments, lexed = _lexed(command)
+    if not lexed or depth > 4:
+        return False
+    for index, segment in enumerate(segments):
+        if any(inner and _finds_and_runs_in(inner, base, folders, depth + 1, )
+               or (inner and _finds_in(inner, base, folders)) for inner in segment.substitutions):
+            return True
+        _assignments, words = pg_shell.strip_assignments(segment.words)
+        words = pg_shell.strip_keywords(words)
+        if not words or os.path.basename(words[0].text) != "find":
+            continue
+        following = segments[index + 1] if index + 1 < len(segments) else None
+        feeds = bool(following and following.piped and following.words
+                     and _is_runner(os.path.basename(following.words[0].text)))
+        if (_find_runs(words) or feeds) and _find_roots_hold(words, base, folders):
+            return True
+    return False
+
+
+def _finds_in(command: str, base, folders) -> bool:
+    """`command` (a substitution's text) is a `find` that searches a folder holding one of
+    `folders`: its output is a path the line goes on to use."""
+    segments, lexed = _lexed(command)
+    for segment in segments if lexed else ():
+        _assignments, words = pg_shell.strip_assignments(segment.words)
+        words = pg_shell.strip_keywords(words)
+        if words and os.path.basename(words[0].text) == "find" and _find_roots_hold(words, base, folders):
+            return True
+    return False
+
+
+def _find_roots_hold(words, base, folders) -> bool:
+    roots = []
+    for word in words[1:]:
+        if word.text.startswith(("-", "(", "!")):
+            break
+        roots.append(word)
+    for word in roots or [pg_shell.Word(".")]:
+        if word.dynamic:
+            continue
+        try:
+            searched = os.path.realpath(os.path.join(str(base or "."), word.text))
+        except (OSError, ValueError):
+            continue
+        if any(_within(folder, searched) or _within(searched, folder) for folder in folders):
+            return True
+    return False
+
+def _links_to_guard(words, base, folders, owns):
+    """A path on the line that is, links followed, inside the guard's folders, or a copy of
+    its CLI: at most 256 path-like words, each read once. An error reading one is no
+    evidence either way, and a path that cannot be read is not followed."""
+    checked = 0
+    for word in words:
+        candidates = [part for part in word.split("=", 1)[-1].split(os.pathsep)
+                      if "/" in part or part.endswith((".py", ".pyz", ".zip"))]
+        if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", word):
+            candidates.append(word.replace(".", "/") + ".py")  # a dotted module name
+        for candidate in candidates:
+            checked += 1
+            if checked > 256:
+                return None
+            if len(candidate) > 4096 or _EXPANDS.search(candidate):
+                continue
+            path = candidate if os.path.isabs(candidate) or not base else os.path.join(str(base), candidate)
+            try:
+                resolved = os.path.realpath(path)
+            except (OSError, ValueError):
+                continue
+            if _within_any(resolved, folders) or _guard_copy(path, owns):
+                return f"`{candidate[:60]}` is, links followed, Package Guard's"
+    return None
+
+
+def _inline_code_texts(command: str) -> list:
+    """The text the line hands an interpreter as code: the word after `-c` or `-e`, a
+    heredoc's body, a here-string, and the words of a command piped into it. A script it
+    reads from a file (`python3 x.py < in.json`) is no text of the line. A line the lexer
+    cannot read is all code."""
+    segments, lexed = _lexed(command)
+    if not lexed:
+        return [command]
+    texts = []
+    for index, segment in enumerate(segments):
+        _assignments, words = pg_shell.strip_assignments(segment.words)
+        words = pg_shell.strip_keywords(words)
+        if not words:
+            continue
+        name = os.path.basename(words[0].text)
+        if not _is_runner(name) or name in _WRAPPERS:
+            continue
+        for at, word in enumerate(words[1:], start=1):
+            if _INLINE_FLAGS.fullmatch(word.text) and word.text != "-" and at + 1 < len(words):
+                texts.append(words[at + 1].text)
+        texts += [body for body, _expands in segment.heredocs]
+        texts += [target.text for op, target in segment.redirects if op == "<<<"]
+        if segment.piped and index:
+            texts += [word.text for word in segments[index - 1].words]
+    return texts
+
+
+def _inline_code(command: str) -> bool:
+    """A segment hands code to an interpreter on the line or on standard input: `-c`, `-e`,
+    `-`, a heredoc, a here-string, a redirection in or a pipe."""
+    segments, lexed = _lexed(command)
+    if not lexed:
+        return True
+    for segment in segments:
+        _assignments, words = pg_shell.strip_assignments(segment.words)
+        words = pg_shell.strip_keywords(words)
+        if not words:
+            continue
+        name = os.path.basename(words[0].text)
+        if not _is_runner(name) or name in _WRAPPERS:
+            continue
+        if (segment.had_heredoc or segment.piped or len(words) == 1
+                or any(op in ("<", "<<<") for op, _target in segment.redirects)
+                or any(_INLINE_FLAGS.fullmatch(word.text) for word in words[1:])):
+            return True
+    return False
+
+
+def _cd_into_guard(command: str, cwd, root, plugin):
+    """The guard's code folder, when the line changes directory into it, or None: a literal
+    or glob target that lands there, or a target built at run time (`$(...)`, a variable)
+    on a line that reaches the guard (`_reaches_guard`). The state folder is not refused
+    here: a line run from it that runs code or writes is refused by those checks."""
+    code, _state, _near = _guard_places(root, plugin)
+    base = cwd or (None if plugin else root)
+    for place in _landings(command, base):
+        if _within_any(place, code):
+            return place
+    segments, lexed = _lexed(command)
+    for segment in segments if lexed else ():
+        _assignments, words = pg_shell.strip_assignments(segment.words)
+        words = pg_shell.strip_keywords(words)
+        if not words or os.path.basename(words[0].text) not in pg_parser.verbs.CD_COMMANDS:
+            continue
+        operands = [w for w in words[1:] if not w.text.startswith("-")]
+        if (operands and operands[0].dynamic and not _GLOB_ONLY.fullmatch(operands[0].text)
+                and _reaches_guard(command, cwd, root, plugin)):
+            return operands[0].text
+    return None
+
+
+def _read_only_cli_line(command: str, cwd, root, plugin) -> bool:
+    """The guard's CLI showing something, given by a literal path to its `cli.py` (or `-m cli`
+    from its folder): `python3 cli.py show <id>`, `cd /tmp && uv run ... <path>/cli.py status`.
+    Every other command on the line is a plain reader or a `cd` to a literal folder that is
+    not the guard's, and nothing on the line is built at run time."""
+    segments, lexed = _lexed(command)
+    if not lexed or not segments:
+        return False
+    owns = _own_clis(root, plugin)
+    code, state, _near = _guard_places(root, plugin)
+    base = cwd or (None if plugin else root)
+    calls = 0
+    for segment in segments:
+        if (segment.redirects or segment.substitutions or segment.had_heredoc or segment.background
+                or any(word.dynamic or word.assign for word in segment.words)):
+            return False
+        words = [word.text for word in segment.words]
+        if words and words[0] == "cd" and len(words) == 2:
+            if not _landings(f"cd {shlex.quote(words[1])}", base) or any(
+                    _within_any(place, code + state) for place in _landings(f"cd {shlex.quote(words[1])}", base)):
+                return False
+            continue
+        if pg_parser.pure_reader(segment):
+            continue
+        if calls or not _read_only_cli_call(words, command, base, owns):
+            return False
+        calls += 1
+    return calls == 1
+
+
+def _read_only_cli_call(words, command, base, owns) -> bool:
+    if words[:2] == ["uv", "run"] and len(words) > 5 and set(words[2:5]) == _REQUIRED_CLI_FLAGS:
+        script, rest = words[5], words[6:]
+    elif words and _PYTHON_HEAD.fullmatch(os.path.basename(words[0])):
+        if words[1:3] == ["-m", "cli"]:
+            script, rest = "cli.py", words[3:]
+        elif len(words) > 1:
+            script, rest = words[1], words[2:]
+        else:
+            return False
+    else:
+        return False
+    if not rest or not _may_be_own_cli(script, command, base, owns, strict=True):
+        return False
+    verb, tail = rest[0], rest[1:]
+    if len(tail) >= 2 and tail[0] == "--root":
+        tail = tail[2:]
+    if verb == "show":
+        return bool(tail) and all(_REVIEW_ID_TOKEN.match(word) for word in tail)
+    return verb == "status" and not tail
+
+
+def _line_refusal(why: str, root) -> str:
+    """The refusal of a line that may run code and reaches the guard."""
+    inside = why.startswith("the working directory")
+    lead = ("PACKAGE_GUARD_UNSUPPORTED: this line runs a program, and the shell is inside Package "
+            "Guard's own folders, which are not a place to work. " if inside else
+            f"PACKAGE_GUARD_UNSUPPORTED: this line runs a program and reaches Package Guard's own "
+            f"files ({why}). ")
+    return (lead + "Package Guard cannot tell what such a line does to its approvals, so it refuses "
+            "it, whatever it was for.\n"
+            "- To read Package Guard's files, use the Read tool, or `cat`, `grep` or `jq` with their "
+            f"path from the project root ({root}), with no interpreter.\n"
+            "- To run Package Guard's CLI, run it as its own command, exactly as it prints it:\n  "
+            f"{store.cli_command(root, '<subcommand>', '...').rstrip()}\n"
+            f"- {_OWN_PROGRAM}")
+
+
+def _cd_refusal(place: str, root) -> str:
+    return ("PACKAGE_GUARD_UNSUPPORTED: this line changes directory into Package Guard's own "
+            f"folder ({place}). Nothing is done from inside it: read Package Guard's files with "
+            "the Read tool, or with `cat`, `ls`, `grep` or `jq` and their path from the project "
+            f"root ({root}), and run its CLI exactly as it prints it:\n  "
+            f"{store.cli_command(root, '<subcommand>', '...').rstrip()}")
+
+
+# Command words that write the files they are given: a write whose target the text does
+# not show is read by `_hidden_state_write`.
+_WRITERS = frozenset({"tee", "cp", "mv", "ln", "install", "rsync", "dd", "truncate", "touch", "rm",
+                      "unlink", "tar", "unzip", "cpio", "patch", "chmod", "chown", "sponge"})
+# Of those, the ones that write only their last operand.
+_COPIERS = frozenset({"cp", "mv", "ln", "install", "rsync"})
+
+
+def _hidden_state_write(command: str, cwd, root, plugin) -> bool:
+    """A write to Package Guard's state whose path the text does not show: a redirection or a
+    writer (`cp`, `tee`, `tar`, ...) given a word built at run time, on a line that names
+    the state (`package-guard`, `package_guard`, a `.claude` word that expands, a variable
+    set to a `.claude` path); or any write while the shell is, or the line changes, into
+    the state folder or the project's `.claude`."""
+    segments, lexed = _lexed(command)
+    if not lexed:
+        return False
+    text = _SHELL_QUOTING.sub("", command)
+    lowered = text.lower()
+    names_state = ("package-guard" in lowered or "package_guard" in lowered
+                   or any(".claude" in word.lower() and _EXPANDS.search(word) for word in text.split())
+                   or _set_to_claude_and_used(text) is not None)
+    _code, state, near = _guard_places(root, plugin)
+    base = cwd or (None if plugin else root)
+    in_state = bool((base and _within_any(base, state + near))
+                    or any(_within_any(place, state + near) for place in _landings(command, base)))
+    if not (names_state or in_state):
+        return False
+    for segment in segments:
+        _assignments, words = pg_shell.strip_assignments(segment.words)
+        words = pg_shell.strip_keywords(words)
+        writes = [target for op, target in segment.redirects
+                  if op in pg_shell.WRITE_REDIRECTS and not _harmless_redirect(op, target)]
+        name = os.path.basename(words[0].text) if words else ""
+        if name in _WRITERS:
+            operands = [word for word in words[1:] if not word.text.startswith("-") or word.dynamic]
+            writes += operands[-1:] if name in _COPIERS else operands
+        if in_state and any(target.dynamic or not os.path.isabs(target.text)
+                            or _within_any(target.text, state + near) for target in writes):
+            return True
+        if names_state and any(target.dynamic for target in writes):
+            return True
+    return False
 
 # Guard state -- vetted.json, declined.json, the reports, the identity
 # catalogs -- is written only by the guard CLI behind its prompts. In a project
@@ -124,7 +1320,8 @@ def _names_cli_verb(command: str, plugin: bool) -> bool:
 # show is out of reach; the sandbox closes that gap.
 _GUARD_STATE_SEGMENT = ".claude/package-guard/"
 _GUARD_LOCK_RULE = "Edit(.claude/hooks/package_guard/**)"
-_STATE_MARKERS = (".claude/package-guard", ".config/package-guard", "trusted-packages.json")
+_STATE_MARKERS = (".claude/package-guard", ".config/package-guard", "trusted-packages.json",
+                  ".local/state/package-guard", "package-guard/approvals")
 # `.claude` covers a write to a directory containing the locked files when the
 # command is not understood (`rm -rf "$PWD/.claude"`).
 _SOURCE_MARKERS = ("package_guard", "package-vetter", "skills/package-guard",
@@ -136,7 +1333,7 @@ _SOURCE_PATHS = (".claude/hooks/package_guard", ".claude/agents/package-vetter.m
 _GUARD_STATE_WRITERS = re.compile(
     r"(?:^|[\s;&|(`'\"{,])"
     r"(?:tee|cp|mv|rm|rmdir|truncate|touch|ln|chmod|chown|dd|sponge|install|unlink|shred|"
-    r"sed|perl|sort|uniq|tree|awk|gawk|find|curl|wget|rsync|scp|tar|unzip|patch|"
+    r"sed|perl|sort|uniq|tree|xxd|base64|awk|gawk|find|curl|wget|rsync|scp|tar|unzip|patch|"
     r"git\s+(?:\S+\s+)*?(?:checkout|restore|rm|mv|apply|stash|reset|clean|am|switch|pull|merge|"
     r"rebase|cherry-pick|revert|read-tree|checkout-index)"
     r"|git\s.*--output\S*)"
@@ -259,6 +1456,58 @@ def _strip_heredocs(command: str) -> str:
                    + command[match.end():line_end] + command[end:])
 
 
+# `shlex` reads a line one character at a time in Python, which made a 200,000-character
+# word cost the hook a second per reading. Text with no backslash (and, for the
+# punctuated reading, no `#`) and with every quote closed is split by these patterns
+# into exactly the tokens shlex gives; anything else goes to shlex.
+_QUOTED_SPAN = r"'[^']*'|\"[^\"]*\""
+_SHLEX_WORDS = re.compile(r"(?:[^ \t\r\n'\"]+|" + _QUOTED_SPAN + r")+")
+_SHLEX_PUNCTUATED = re.compile(r"[();<>|&]+|(?:[^ \t\r\n'\"();<>|&]+|" + _QUOTED_SPAN + r")+")
+_SHLEX_BLANKS = re.compile(r"[ \t\r\n]*")
+_UNQUOTE = re.compile(_QUOTED_SPAN)
+
+
+def _fast_tokens(pattern, text: str):
+    """The tokens `pattern` reads, quotes removed, or None when it does not read all of
+    `text` (an unclosed quote)."""
+    tokens, index, length = [], 0, len(text)
+    while True:
+        index = _SHLEX_BLANKS.match(text, index).end()
+        if index >= length:
+            return tokens
+        match = pattern.match(text, index)
+        if match is None:
+            return None
+        word = match.group(0)
+        tokens.append(_UNQUOTE.sub(lambda m: m.group(0)[1:-1], word) if ("'" in word or '"' in word)
+                      else word)
+        index = match.end()
+
+
+def _split(command: str) -> list:
+    """`shlex.split(command)`: raises ValueError as it does."""
+    if "\\" not in command:
+        tokens = _fast_tokens(_SHLEX_WORDS, command)
+        if tokens is not None:
+            return tokens
+    return shlex.split(command)
+
+
+def _punctuated_tokens(text: str):
+    """The tokens of a posix `shlex.shlex(text, punctuation_chars=True)` with whitespace
+    split, or None when it cannot read them."""
+    if "\\" not in text and "#" not in text:
+        tokens = _fast_tokens(_SHLEX_PUNCTUATED, text)
+        if tokens is not None:
+            return tokens
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
+
+
 def _segments(command: str):
     """[("seg", words, out-redirects, in-redirects, piped) | ("push",) | ("pop",)].
 
@@ -266,11 +1515,8 @@ def _segments(command: str):
     command = _strip_heredocs(command)
     if any(s in command for s in ("$(", "${", "`", "<(", ">(")):
         raise _NotUnderstood
-    lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    try:
-        tokens = list(lexer)
-    except ValueError:
+    tokens = _punctuated_tokens(command.replace("\n", " ; "))
+    if tokens is None:
         raise _NotUnderstood
     items = []
     state = {"words": [], "out": [], "in": [], "piped": False}
@@ -691,11 +1937,29 @@ def _tree_command_writes(name, args, here, resolve, extraction_covers, tree_over
     return False
 
 
+def _output_option_values(args):
+    """The words an output option names: `-o f`, `-of`, `-nro f`, `-nrof`, `--output=f`,
+    `--output f` and its GNU abbreviations (`--out=f`, `--o f`)."""
+    targets = []
+    for i, arg in enumerate(args):
+        following = args[i + 1] if i + 1 < len(args) else ""
+        if arg.startswith("--"):
+            name, eq, value = arg[2:].partition("=")
+            if name and "output".startswith(name):
+                targets.append(value if eq else following)
+        elif arg.startswith("-") and "o" in arg[1:]:
+            rest = arg[arg.index("o", 1) + 1:]
+            targets.append(rest or following)
+    return [t for t in targets if t]
+
+
 def _precise_guard_write(command: str, root, cwd, locked: bool):
     """Return (understood, kind-or-None)."""
     home = str(Path.home())
     root = os.path.normpath(str(root))
-    state = [os.path.join(root, p) for p in _STATE_PATHS] + [os.path.join(home, ".config/package-guard")]
+    state = [os.path.join(root, p) for p in _STATE_PATHS] + [
+        os.path.join(home, ".config/package-guard"), os.path.join(home, ".local/state/package-guard"),
+        str(store.approvals_dir().parent)]
     source = [os.path.join(root, p) for p in _SOURCE_PATHS] if locked else []
     if locked and store.plugin_root():
         source.append(store.plugin_root())
@@ -892,7 +2156,30 @@ def _precise_guard_write(command: str, root, cwd, locked: bool):
                         kept.append(a)
                 found = check(kept)
             elif name == "mv":
-                found = check(operands)
+                # A move removes each source, so a source that is or holds a guard file writes it.
+                # The destination gains only the sources' own names, as a copy's does: `mv a b .`
+                # writes ./a and ./b, not everything under `.`.
+                kept, drop, directory = [], False, None
+                for a in args:
+                    if drop is True:
+                        drop = False
+                    elif drop == "t":
+                        directory, drop = a, False
+                    elif a in ("-t", "--target-directory"):
+                        drop = "t"
+                    elif a.startswith("--target-directory="):
+                        directory = a.split("=", 1)[1]
+                    elif a in ("-S", "--suffix"):
+                        drop = True
+                    elif not a.startswith("-"):
+                        kept.append(a)
+                if directory is None:
+                    if len(kept) < 2:
+                        raise _NotUnderstood
+                    directory, kept = kept[-1], kept[:-1]
+                found = check(kept) or check(
+                    [directory] + [os.path.join(directory, os.path.basename(k.rstrip("/"))) for k in kept],
+                    ancestors=False)
             elif name in _COPIERS:
                 skip = _TAKES_VALUE.get(name, set())
                 kept, drop, directory = [], False, None
@@ -936,14 +2223,15 @@ def _precise_guard_write(command: str, root, cwd, locked: bool):
                         found = check(kept, base=target_dir)
             elif name == "dd":
                 found = check([a[3:] for a in args if a.startswith("of=")])
-            elif name in ("sort", "tree"):
-                # Readers with an output-file option.
-                targets = [a.split("=", 1)[1] for a in args if a.startswith("--output=")]
-                targets += [b for a, b in zip(args, args[1:]) if a in ("-o", "--output")]
-                targets += [a[2:] for a in args if a.startswith("-o") and len(a) > 2]
-                found = check(targets)
-            elif name == "uniq":
-                found = check(operands[1:2])
+            elif name in ("sort", "tree", "base64"):
+                # Readers with an output-file option: `-o f`, `-of`, `-nro f`, `--output=f`,
+                # `--out f` (GNU takes a long option abbreviated).
+                found = check(_output_option_values(args))
+            elif name in ("uniq", "xxd"):
+                # `uniq [in [out]]`, `xxd [-r] [in [out]]`: every operand after the first may be
+                # the output (an option's value is counted as an operand, which only refuses
+                # more), and `-` is standard input, an operand too.
+                found = check([a for a in args if a == "-" or not a.startswith("-")][1:])
             else:
                 # A command the pass does not model. Judged on its own text
                 # when nothing else can steer it: not fed by a pipe or stdin,
@@ -1064,9 +2352,17 @@ def _guard_write(command: str, root, cwd=None, locked: bool | None = None):
             uninstall or "package-guard" in command or "package_guard" in command):
         return "source"
     understood, found = _precise_guard_write(command, root, cwd, locked)
-    if understood:
+    if found:
         return found
-    return _coarse_guard_write(command, locked) or _coarse_config_write(command, root)
+    if not understood:
+        found = _coarse_guard_write(command, locked) or _coarse_config_write(command, root)
+        if found:
+            return found
+    # The precise pass reads `> $F` as a write to a file named `$F`: a write whose path the
+    # text does not show is read here, after both passes have had their say.
+    if _hidden_state_write(command, cwd, root, store.plugin_mode()):
+        return "state"
+    return None
 
 
 def _writes_guard_state(command: str, root=None, cwd=None) -> bool:
@@ -1123,10 +2419,11 @@ def _clean_project_cli(tokens, root, cwd) -> bool:
 
 
 _CLI_VERBS = ("show", "approve", "decline", "undecline", "revoke", "reconcile", "audit", "mode",
-              "baseline", "git-owners", "bench-config")
-# These two take their raw tokens, like `mode`: a parsed argument list drops every `--flag`,
-# and nothing a person alone may do is told apart by a flag.
-_RAW_TAIL_VERBS = ("mode", "baseline", "git-owners", "bench-config")
+              "baseline", "git-owners", "bench-config", "env", *pg_mode.FRIENDLY_VERBS)
+# These take their raw tokens, like `mode`: a parsed argument list drops every `--flag`,
+# and nothing a person alone may do is told apart by a flag. The short names of `mode`
+# (`status`, `on`, `warn`, `off`) take the same path, so they are read the same way.
+_RAW_TAIL_VERBS = ("mode", "baseline", "git-owners", "bench-config", "env", *pg_mode.FRIENDLY_VERBS)
 _REVIEW_ID_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 # A path token must mean the same to the shell as to this parser.
 _UNSAFE_PATH_TOKEN = re.compile(r"[$`*?\[\]{}()<>|&;!\n\x00]")
@@ -1154,8 +2451,10 @@ def _plugin_cli_call(tokens, root):
         if slashed.rsplit("/", 1)[-1] != "cli.py":
             continue
         following = tokens[i + 1] if i + 1 < len(tokens) else None
-        if following in _CLI_VERBS or "package_guard" in slashed or (
-                _plain_abs_path(token) and os.path.realpath(token) == own):
+        if "package_guard" in slashed or (
+                _plain_abs_path(token) and os.path.realpath(token) == own) or (
+                following in _CLI_VERBS and (_REQUIRED_CLI_FLAGS <= set(tokens)
+                                             or _may_be_own_cli(token, " ".join(tokens), None))):
             looks = True
             break
     if not looks:
@@ -1190,6 +2489,343 @@ def _plugin_cli_call(tokens, root):
         if rid not in ids:
             ids.append(rid)
     return verb, ids
+
+
+# The guard CLI forms that change no guard state and need no person. Each is allowed
+# standalone, and only these may share a line with plain readers after them (`_cli_chain`).
+# `mode` is not here although a bare `mode` only shows: its name is a mode verb, which the
+# self-protection refuses in any line that is not the CLI alone. `status` and `env` are not
+# here either: an installed project's sandbox lets `cli.py status *` and `cli.py env *` run
+# outside it (install.SANDBOX_EXCLUDED), matched on text, and that text could match a whole
+# compound line, taking its readers out of the sandbox with it. `reconcile` and `audit`
+# are not here: they write reports and the audit cache. Read from the raw tokens after the
+# verb, never a parsed list that drops `--flags`.
+def _read_only_cli_form(verb, tail) -> bool:
+    tail = list(tail)
+    if verb == "show":
+        return all(_REVIEW_ID_TOKEN.match(token) for token in tail)
+    if verb == "git-owners":
+        return tail == ["list"]
+    if verb == "baseline":
+        return tail in (["list"], ["trust"]) or (
+            len(tail) == 2 and tail[0] in ("show", "export") and bool(_BASELINE_ID_TOKEN.match(tail[1])))
+    if verb == "bench-config":
+        return tail[:1] == ["check"]
+    return False
+
+
+# What may join a reader to the guard command, or to the reader before it.
+_CHAIN_JOINS = ((";",), ("&&",), ("|",))
+
+
+def _harmless_redirect(operator, target) -> bool:
+    """`2>&1`, `>&2`, `>/dev/null`: nothing is read in and no file is written."""
+    if target.dynamic:
+        return False
+    if operator == ">&":
+        return target.text.isdigit() or target.text == "-"
+    return operator in pg_shell.WRITE_REDIRECTS and target.text == "/dev/null"
+
+
+def _project_allow_problem(command, tokens):
+    """Why a standalone project CLI call the hook would allow is not the plain form the guard
+    prints, or None. An allow skips the person, so it is given only to the exact form: the
+    absolute path of cli.py with no `~`, `.` or `..`, the verb written plainly right after it,
+    and for `show` only review ids, for `audit` and `reconcile` nothing. The plugin form holds
+    the same rule in `_plugin_cli_call`."""
+    script = tokens[5]
+    if (not os.path.isabs(script) or _UNSAFE_PATH_TOKEN.search(script) or "~" in script
+            or any(part in (".", "..") for part in script.replace("\\", "/").split("/"))):
+        return "the path to cli.py must be the plain absolute path Package Guard prints"
+    segments, lexed = pg_shell.segment(command)
+    words = segments[0].words if lexed and len(segments) == 1 else []
+    if len(words) != len(tokens) or len(tokens) < 7 or words[6].quoted or words[6].text != tokens[6]:
+        return "the subcommand must be written plainly, directly after cli.py"
+    verb, rest = tokens[6], tokens[7:]
+    if verb == "show" and not all(_REVIEW_ID_TOKEN.match(token) for token in rest):
+        return "only review ids may follow `show`"
+    if verb in ("audit", "reconcile") and rest:
+        return f"`{verb}` takes nothing after it"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Rule P: what an allow may cover
+#
+# An allow skips Claude Code's own permission prompt for the WHOLE line. So the hook allows
+# a line only when the lexer read all of it with certainty and every command the shell will
+# run on it is (a) a package command the guard checked, (b) the guard's own CLI alone, in
+# its printed form, or (c) a plain reader from the table's `chain_readers`. Every allow the
+# hook computes passes `_rule_p_problem` in `evaluate`, the one place the rule lives; a line
+# that fails it gets no decision, so Claude Code's own permission flow judges the whole line.
+# Refusals are unaffected: they were decided before the allow was.
+# ---------------------------------------------------------------------------
+
+# What may join two commands of an allowed line. Grouping (`(`, `{`), `;;`, a background `&`
+# and anything else is not on it.
+_RULE_P_JOINS = frozenset({";", "&&", "||", "|", "|&", "\n"})
+# Heads that run, or change how they run, another command: never a package segment's head.
+_RULE_P_NOT_HEADS = (pg_parser.verbs.PEEL_WRAPPERS | pg_parser.verbs.RECURSIVE_WRAPPERS
+                     | pg_shell.KEYWORDS | set(pg_parser.verbs.STRING_RUNNERS)
+                     | set(pg_parser.verbs.STDIN_SHELLS))
+
+
+def _rule_p_controls(command) -> bool:
+    """A control character other than tab and newline: the shells differ on them (bash drops
+    a NUL, zsh keeps it; `\\r` is a word character), and no honest command holds one."""
+    return any((ord(c) < 32 and c not in "\t\n") or c == "\x7f" for c in command)
+
+
+def _rule_p_guard_cli(segment, command, tokens, root, cwd, plugin) -> bool:
+    """(b): the line is the guard's own CLI and nothing else, in the form it prints."""
+    if (segment.redirects or segment.substitutions or segment.had_heredoc or segment.background
+            or not set(segment.opened_by + segment.closed_by) <= {"\n"}
+            or any(word.dynamic for word in segment.words)):
+        return False
+    if tokens is None or [word.text for word in segment.words] != list(tokens):
+        return False
+    if plugin:
+        return isinstance(_plugin_cli_call(tokens, root), tuple)
+    return bool(_guard_cli_call(tokens) and _clean_project_cli(tokens, root, cwd)
+                and len(tokens) > 6 and _project_allow_problem(command, tokens) is None)
+
+
+# Installer settings that change how a run looks or how long it waits, and nothing about
+# which package, binary, cache or directory it uses. The installer tables pass more names
+# than these without a refusal (`UV_PYTHON_INSTALL_DIR`, `UV_RESOLUTION`, a cache folder);
+# such a name is not refused here either, it only does not get the allow.
+_RULE_P_SETTINGS = re.compile(
+    r"(?:UV_(?:NO_PROGRESS|NO_WRAP|LOG_CONTEXT|HTTP_[A-Z_]+|REQUEST_TIMEOUT|CONCURRENT_[A-Z_]+"
+    r"|NO_CACHE|REQUIRE_HASHES|COMPILE_BYTECODE(?:_TIMEOUT)?)"
+    r"|PIP_(?:DISABLE_PIP_VERSION_CHECK|NO_CACHE_DIR|NO_COLOR|NO_INPUT|NO_WARN_SCRIPT_LOCATION"
+    r"|PROGRESS_BAR|QUIET|RETRIES|TIMEOUT|REQUIRE_VIRTUALENV)"
+    r"|(?:NPM|PNPM)_CONFIG_(?:AUDIT|FUND|LOGLEVEL|PROGRESS|UPDATE_NOTIFIER|YES|IGNORE_SCRIPTS"
+    r"|SAVE_EXACT|MAXSOCKETS|FETCH_[A-Z_]+)"
+    r"|BUN_CONFIG_(?:DNS_RESULT_ORDER|HTTP_RETRY_COUNT|MAX_HTTP_REQUESTS|VERBOSE_FETCH)"
+    r"|BENCH_(?:DISABLE_UV|USE_UV)|COREPACK_ENABLE_DOWNLOAD_PROMPT)")
+
+
+def _rule_p_variable(word, head) -> bool:
+    """A `NAME=value` in front of a package command that the guard checked: a literal value
+    set (not appended) to a name the command's own installer reads and its table passes as
+    `allow`, `locked` or `path`, a `YARN_` setting, which the parser holds to the rc
+    rules, or uv's `VIRTUAL_ENV`, which the parser reads as the target. Any other name (`PATH`, `NODE_OPTIONS`, `CI`) is one the guard did not read."""
+    name, _value, appends = pg_parser._assignment(word)
+    if word.quoted or word.dynamic or appends:
+        return False
+    installer = pg_parser.verbs.lookup(pg_parser._executable(head)) or {}
+    families = installer.get("env") or ()
+    for family in [families] if isinstance(families, str) else families:
+        if family == "yarn" and pm_config.yarn_env_key(name):
+            return True
+        if family == "uv" and name == "VIRTUAL_ENV":
+            return True
+        kind = pg_parser.verbs.classify_env(family, name)
+        if kind in ("locked", "path"):
+            return True
+        if kind == "allow" and _RULE_P_SETTINGS.fullmatch(name.upper().replace("-", "_")):
+            return True
+    return False
+
+
+def _inside_project(path, root, cwd) -> bool:
+    """A command word with a `/` that names a file inside the project (`.venv/bin/pip`,
+    `./node_modules/.bin/x`), links followed."""
+    if root is None:
+        return False
+    try:
+        project = os.path.realpath(str(root))
+        target = os.path.realpath(os.path.join(str(cwd or root), path))
+        return os.path.commonpath([project, target]) == project
+    except (OSError, ValueError):
+        return False
+
+
+def _rule_p_package(segment, command, root=None, cwd=None) -> bool:
+    """(a): a package command, written plainly: its command word an unquoted literal that
+    is no wrapper, shell or keyword, no word built at run time, no stdin fed to it, every
+    assignment in front of it one the guard checked (`_rule_p_variable`), and what the
+    parser reads from it alone is a package operation. Only an allow the gate computed
+    reaches this check, so the operation it reads was checked."""
+    assignments, words = pg_shell.strip_assignments(segment.words)
+    if not words or segment.piped:
+        return False
+    head = words[0]
+    if (head.quoted or head.dynamic or head.assign or head.glued_op or not head.text
+            or "\\" in head.text):
+        # A backslash is a path separator to the parser (`$$\npm` read as `npm`), never
+        # to the shell: such a word is not a plain command word.
+        return False
+    if any(word.dynamic for word in segment.words):
+        return False
+    if pg_parser._executable(head.text) in _RULE_P_NOT_HEADS or head.text in _RULE_P_NOT_HEADS:
+        return False
+    if "/" in head.text and not _inside_project(head.text, root, cwd):
+        # The installer is known by its file name: `/tmp/x/npm` is not the user's npm.
+        return False
+    if not all(_rule_p_variable(word, head.text) for word in assignments):
+        return False
+    try:
+        result = pg_parser.parse_command(shlex.join(word.text for word in segment.words))
+    except Exception:  # noqa: BLE001 - what cannot be read is not plain
+        return False
+    return result.kind == "package"
+
+
+def _rule_p_problem(command, root, cwd, plugin, decision) -> str | None:
+    """Why the allow `decision` may not stand for `command` under Rule P, or None."""
+    out = (decision or {}).get("hookSpecificOutput") or {}
+    if out.get("permissionDecision") != "allow":
+        return None
+    if not isinstance(command, str) or not command.strip():
+        return "the line is empty"
+    if _rule_p_controls(command):
+        return "the line holds a control character"
+    segments, lexed = pg_shell.segment(command)
+    if not lexed or not segments:
+        return "the line could not be read with certainty"
+    try:
+        tokens = _split(command)
+    except ValueError:
+        tokens = None
+    if len(segments) == 1 and _rule_p_guard_cli(segments[0], command, tokens, root, cwd, plugin):
+        return None
+    packages = 0
+    for segment in segments:
+        joins = set(segment.opened_by) | set(segment.closed_by)
+        if not joins <= _RULE_P_JOINS or segment.background or segment.had_heredoc:
+            return "the line groups, backgrounds or feeds a command"
+        if segment.substitutions or not all(
+                _harmless_redirect(op, target) for op, target in segment.redirects):
+            return "a command on the line carries a substitution or a redirection"
+        if _rule_p_package(segment, command, root, cwd):
+            packages += 1
+            continue
+        if pg_parser.pure_reader(segment):
+            continue
+        return f"`{' '.join(w.text for w in segment.words)[:60]}` is not a package command or a plain reader"
+    if not packages:
+        return "the line holds no package command"
+    return None
+
+
+def _without_allow(decision: dict, why: str) -> dict:
+    """The allow taken back: no decision, so Claude Code's own permission flow judges the
+    line. What the allow told the agent or the person stays."""
+    out = decision.get("hookSpecificOutput") or {}
+    context = ("Package Guard checked the package command(s) on this line and has nothing "
+               f"against them, but it gives no allow to a line with other parts ({why}); "
+               "Claude Code's own permission rules decide it. To have the install go through "
+               "on Package Guard's check alone, run it as its own command.")
+    reply = {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
+    reply["hookSpecificOutput"]["additionalContext"] = "\n\n".join(
+        part for part in (context, out.get("additionalContext")) if part)
+    if decision.get("systemMessage"):
+        reply["systemMessage"] = decision["systemMessage"]
+    return reply
+
+
+def _cli_chain(command, tokens, root, cwd, plugin, transcript_path=None):
+    """A line whose first command is Package Guard's own CLI, or that `shlex`
+    reads as one, but which is not that command alone.
+
+    None: the line is not the CLI, or it is the CLI alone and plain, and the standalone
+    path decides it as before. "reader": a read-only form (`_read_only_cli_form`) followed
+    by `;`, `&&` or `|` and pure readers (`parser.pure_reader`, the table's read-only heads)
+    and nothing else; the rest of the hook then judges the line like any other, and no
+    allow is given for it. Otherwise the refusal, which tells the agent to run the guard
+    command as its own command.
+
+    The standalone path reads the whole line with `shlex`, which takes `&&`, `|` and the
+    words after them for review ids, so `show && <anything>` used to be allowed. It now
+    runs only when the shell lexer and `shlex` read the same single plain command."""
+    segments, lexed = pg_shell.segment(command)
+    first = segments[0] if segments else None
+    first_tokens = [word.text for word in first.words] if first is not None else []
+
+    def looks(candidate):
+        if not candidate:
+            return False
+        if plugin:
+            return _plugin_cli_call(candidate, root) is not None
+        return bool(_guard_cli_call(candidate))
+
+    if not (looks(tokens) or looks(first_tokens)):
+        return None
+    plain = (lexed and len(segments) == 1 and first_tokens == list(tokens or ())
+             and not (first.redirects or first.substitutions or first.had_heredoc or first.background)
+             and not any(word.dynamic for word in first.words))
+    if plain:
+        return None
+    # A mode verb anywhere in such a line gets the mode refusal, as before.
+    if _MODE_DOWN_HINT.search(command) or _MODE_DOWN_HINT.search(_SHELL_QUOTING.sub("", command)):
+        return _mode_cli_decision(None, root)
+
+    verb, tail, call = None, None, None
+    if lexed and first is not None and not any(word.dynamic for word in first.words):
+        if plugin:
+            outcome = _plugin_cli_call(first_tokens, root)
+            if isinstance(outcome, dict):
+                return outcome
+            if outcome:
+                verb, tail, call = outcome[0], first_tokens[9:], outcome
+        else:
+            outcome = _guard_cli_call(first_tokens)
+            if (outcome and _clean_project_cli(first_tokens, root, cwd) and len(first_tokens) > 6
+                    and first_tokens[6] == outcome[0]):
+                verb, tail = outcome[0], first_tokens[7:]
+                call = (verb, tail if verb in _RAW_TAIL_VERBS else outcome[1])
+    if call is None and plugin and tokens:
+        # A plugin call that `shlex` already reads as malformed keeps its own refusal.
+        whole = _plugin_cli_call(tokens, root)
+        if isinstance(whole, dict):
+            return whole
+
+    def refuse(why):
+        if verb in _CLI_VERBS and tail is not None:
+            form = store.cli_command(root, verb, shlex.join(tail))
+        else:
+            form = store.cli_command(root, "<subcommand>", "...")
+        return _decision(
+            "deny",
+            f"PACKAGE_GUARD_UNSUPPORTED: {why}. Run the Package Guard command as its own command, "
+            "with nothing before or after it, exactly as:\n  "
+            f"{form.rstrip()}\n"
+            "Only a command that just shows something (show, baseline list, baseline show, baseline "
+            "export, baseline trust, git-owners list, bench-config check) may be followed by `;`, `&&` "
+            "or `|` and one of the readers ls, cat, grep, head, tail, wc or jq.")
+
+    if call is None:
+        return refuse("this line joins Package Guard's CLI to other shell syntax it cannot read")
+    if not _read_only_cli_form(verb, tail):
+        if verb in _RAW_TAIL_VERBS:
+            # A form that is the person's alone keeps its own refusal, so the agent is
+            # never told to run it by itself instead. These decisions only read.
+            own = _handle_cli(call, root, transcript_path)
+            if own["hookSpecificOutput"]["permissionDecision"] == "deny":
+                return own
+        return refuse(f"`{shlex.join([verb, *tail])}` is not one of the forms that only show something "
+                      "(it may change what Package Guard allows, or need the user's prompt), so it may "
+                      "not share a line with another command")
+    if (first.opened_by or first.substitutions or first.had_heredoc or first.background
+            or not all(_harmless_redirect(op, target) for op, target in first.redirects)):
+        return refuse("the Package Guard command itself carries a redirection, substitution or "
+                      "background `&`")
+    for segment in segments[1:]:
+        if segment.opened_by not in _CHAIN_JOINS:
+            return refuse("only `;`, `&&` or `|` may join a reader to it")
+        if not pg_parser.pure_reader(segment):
+            return refuse("a command after it is not a plain reader (it may write, run another "
+                          "command, or use an expansion)")
+        text = " ".join(word.text for word in segment.words)
+        owns = _own_clis(root, plugin)
+        if (_names_cli_verb(text, plugin, cwd, root)
+                or _runs_launcher(text, cwd or (None if plugin else root), owns)):
+            return refuse("a command after it names Package Guard's CLI or launcher")
+    decision = _handle_cli(call, root, transcript_path)
+    if decision["hookSpecificOutput"]["permissionDecision"] != "allow":
+        return decision
+    return "reader"
 
 
 def _label(identity: dict) -> str:
@@ -1295,6 +2931,19 @@ _UV_UNLOCKED = (
 )
 
 
+def _uv_unlocked(scope) -> str:
+    """The `--locked` refusal, naming the exact command to run instead when the parser could
+    write it back (`ManifestScope.locked_retry`)."""
+    if not scope.locked_retry:
+        return _UV_UNLOCKED
+    return ("PACKAGE_GUARD_UNSUPPORTED: in a uv project, `uv sync` and `uv run` must run with "
+            "`--locked` (or `--frozen`). Without it uv re-resolves pyproject.toml and installs "
+            "versions Package Guard has not reviewed. Add `--locked` right after `sync` or `run` "
+            "(before the command `uv run` starts), and keep the rest of the line: "
+            f"`{scope.locked_retry}`. If uv then reports that the lock is out of date, run `uv lock` as its own command "
+            "first; the next `--locked` run reviews the new lock.")
+
+
 _SCRIPTS_OFF_HINT = ("or install with scripts off: add `--ignore-scripts` to the same "
                      "command")
 # Yarn Berry has no --ignore-scripts (the parser refuses it); its flag is --mode=skip-build.
@@ -1341,11 +2990,8 @@ def _script_steps(body: str):
     """[(words, piped)] of a script body, or None when it cannot be read."""
     if any(s in body for s in ("$(", "`", "<(", ">(", "<<")):
         return None
-    lexer = shlex.shlex(body.replace("\n", " ; "), posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    try:
-        tokens = list(lexer)
-    except ValueError:
+    tokens = _punctuated_tokens(body.replace("\n", " ; "))
+    if tokens is None:
         return None
     steps, words, piped, skip = [], [], False, False
     for token in tokens:
@@ -1370,6 +3016,10 @@ def _script_problem(name, body, scripts, root, chain, depth=0):
     cannot read, or delegates to a script that cannot be resolved."""
     chain = chain + [(name, body)]
     inner = pg_parser.parse_command(body)
+    if any(run.script for run in inner.runs):
+        # A script shorthand (`yarn build`) in a lifecycle body is not followed: it stays what it
+        # was before the shorthand was read, an unknown word the install cannot vouch for.
+        return "acquires", chain
     unvetted = [r for r in inner.requests if not (r.exact_version and store.is_vetted(root, {
         "ecosystem": r.ecosystem, "name": r.name, "version": r.exact_version,
         "registry": r.registry}))]
@@ -1535,17 +3185,17 @@ def _dependency_builds_check(directory, root, kind, removing=False):
             settings = pm_config.pnpm_build_settings(directory, home)
             if settings.bad:
                 return _build_denial(kind, "pnpm's build settings cannot be read: "
-                                     + "; ".join(settings.bad[:5]) + ".", off + ".")
+                                     + "; ".join(settings.bad[:5]) + ". Tell the user,", off + ".")
             if settings.danger:
                 return _build_denial(
                     kind, "`dangerouslyAllowAllBuilds` lets every dependency run its install "
                     "scripts and Package Guard cannot review them.",
-                    "The human removes it, or " + off + ".")
+                    "The human removes it, " + off + ".")
             if settings.never:
                 return _build_denial(
                     kind, "`neverBuiltDependencies` is set; pnpm then runs every dependency's "
                     "build script that it does not name.",
-                    "The human replaces it with an `onlyBuiltDependencies` allow-list, or "
+                    "The human replaces it with an `onlyBuiltDependencies` allow-list, "
                     + off + ".")
             if settings.allow is None:
                 return _build_denial(
@@ -1561,14 +3211,14 @@ def _dependency_builds_check(directory, root, kind, removing=False):
                     kind, "package.json has no `trustedDependencies`, so Bun runs the install "
                     "scripts of its built-in default list (about 367 packages) and Package "
                     "Guard cannot review them. The human declares `trustedDependencies` "
-                    "(even `[]`),", "or " + off + ".")
+                    "(even `[]`),", off + ".")
             lock_list = bun_lock.trusted_dependencies(pg_manifest.pm_lock_path(directory, "bun"))
             extra = sorted(set(lock_list) - set(package_list))
             if extra:
                 return _build_denial(
                     kind, "bun.lock trusts packages that package.json `trustedDependencies` does "
                     f"not ({', '.join(extra[:5])}): the lock is out of date or was edited.",
-                    "Tell the user, or " + off + ".")
+                    "Tell the user, " + off + ".")
             listed = {n.lower() for n in package_list}
         else:
             listed = _yarn_built_names(directory)
@@ -1578,7 +3228,7 @@ def _dependency_builds_check(directory, root, kind, removing=False):
                 return _build_denial(
                     kind, "`dependenciesMeta` allows builds for packages the lock does not "
                     f"contain ({', '.join(unlocked[:5])}): a stale entry would run scripts of "
-                    "whatever gets installed under that name later.", "Tell the user, or "
+                    "whatever gets installed under that name later.", "Tell the user, "
                     + off + ".")
     except (pg_manifest.ManifestError, lock_errors.LockReadError, pm_config.ConfigError) as exc:
         return _decision("deny", f"PACKAGE_GUARD_ERROR: the build-script settings for {kind} could "
@@ -2175,7 +3825,8 @@ def _read_manifest(scope, directory):
         resolved, unresolved = pg_manifest.requirements_dependencies(path)
         return resolved, unresolved, path
     if scope.kind == "uv-project":
-        resolved, unresolved = pg_manifest.uv_project_dependencies(directory, scope.extras)
+        resolved, unresolved = pg_manifest.uv_project_dependencies(
+            directory, scope.extras, adds_named=scope.relocks)
         for built in pg_manifest.uv_built_directories(directory):
             # Syncing builds the packaged root and every editable or
             # path member, each fetching its own backend.
@@ -2373,7 +4024,18 @@ def _render_unpinned(unresolved, where, kind, pins=None) -> str:
         lines.append(f"Run it with {directory} as the working directory, so it resolves the "
                      "manifest above and not another one: change directory in its own command "
                      "first, then run the pinning command bare -- no `cd ... &&`, no pipe, no `;`.")
-        lines += ["", "Then re-run the install. The exact pinned versions become the reviews."]
+        if kind == "npm":
+            # The lock the pinning command writes is the first place the install
+            # scripts show (`hasInstallScript`), so without this the next run is
+            # refused again by `_lifecycle_check` before any review opens.
+            lines += ["", "Then re-run the install with `--ignore-scripts` added, and keep it on the "
+                      "install after approval too: with scripts on, the install is refused again "
+                      "while any package in the new lock that runs an install script has not been "
+                      "reviewed by name. Scripts off also skips package.json's own install-time "
+                      "scripts and any native build; if the project needs one, tell the user it "
+                      "did not run. The exact pinned versions become the reviews."]
+        else:
+            lines += ["", "Then re-run the install. The exact pinned versions become the reviews."]
         if extra:
             lines.append(extra)
     if build:
@@ -2385,6 +4047,10 @@ def _render_unpinned(unresolved, where, kind, pins=None) -> str:
 # Every line is at most this wide, wrapped at spaces only, so a URL or a package
 # name is never split; a wrapped line counts against the prompt's line budget.
 _PROMPT_WIDTH = 100
+# Claude Code shows this many lines of a hook's prompt and folds the rest behind
+# "… (+N more lines)" (measured on 2.1.330). A package or a reason past
+# it is one the user approves without seeing.
+_PROMPT_LINES = 10
 _DETAIL = "    "
 _DETAIL_MORE = "      "
 _OFFICIAL_REGISTRIES = {"npm": pg_parser.NPM_REGISTRY, "pypi": pg_parser.PYPI_REGISTRY}
@@ -2585,9 +4251,18 @@ _CODE_KEYS = {
     "PROVIDER_UNREACHABLE": "partial", "REPORT_NOT_FOUND": "partial",
     "PURPOSE_UNCONFIRMED": "purpose", "TYPO_SQUAT": "lookalike", "SDIST_ONLY": "sdist",
     "RELEASE_DIFF": "diff",
+    "PUBLISHER_NOT_MAINTAINER": "publisher", "NO_PROVENANCE": "provenance",
+    "HEAVY_TREE": "tree", "REPO_MISMATCH": "mismatch",
+    "INSTALL_SCRIPT_FETCH": "fetch", "MALWARE_HISTORY": "malware-history",
 }
 _FIXED_PHRASES = {
     "install": "runs code while installing (install script)",
+    "publisher": "published by an account that is not one of its maintainers",
+    "provenance": "one maintainer, not signed, under 2 years old",
+    "tree": "pulls in over 50 other packages",
+    "mismatch": "its source repository does not match the one it declares",
+    "fetch": "its install script downloads or runs hidden code",
+    "malware-history": "had a malware report in the past year",
     "deprecated": "marked deprecated by its maintainers",
     "repo": "its source repository could not be confirmed",
     "partial": "some checks could not be completed",
@@ -2709,7 +4384,7 @@ class _Phrases:
                     name = match.group(1)
                     break
         if isinstance(name, str) and re.fullmatch(r"[@A-Za-z0-9._/-]{1,214}", name or ""):
-            return f"name is one letter away from '{name}', a far more popular package (possible typosquat)"
+            return f"name is one edit away from '{name}', a far more popular package (possible typosquat)"
         return "name looks like a far more popular package (possible typosquat)"
 
     def phrase(self, key):
@@ -3003,22 +4678,51 @@ def _render_approval(reports, verdicts: dict | None = None) -> str:
                                              0 if details[r["review_id"]] else 1))
     order = [kinds[r["review_id"]] for r in reports]
     count = len(reports)
-    lines = _wrap(_render_header(order), "", "  ")
-    clean = []
-    for report in reports:
-        lines += _render_package_block(report, verdicts.get(report["review_id"]))
-        if kinds[report["review_id"]] == "recommended" and not details[report["review_id"]]:
-            clean.append(report)
-    if "recommended" in order:
-        lines.append("")
-        lines += _render_summary(clean, count, verdicts)
+    header = _wrap(_render_header(order), "", "  ")
+    blocks = [_render_package_block(r, verdicts.get(r["review_id"])) for r in reports]
+    clean = [r for r in reports
+             if kinds[r["review_id"]] == "recommended" and not details[r["review_id"]]]
+    summary = _render_summary(clean, count, verdicts) if "recommended" in order else []
     anyway = "" if set(order) == {"recommended"} else " anyway"
     if count == 1:
-        lines.append(f"Approve this exact version{anyway}? Rejecting installs nothing and declines nothing.")
+        question = f"Approve this exact version{anyway}? Rejecting installs nothing and declines nothing."
     else:
-        lines.append(f"Approve these exact versions{anyway}? To skip one or see details, reject and "
-                     "tell Claude.")
-    return "\n".join(lines)
+        question = (f"Approve these exact versions{anyway}? To skip one or see details, reject and "
+                    "tell Claude.")
+    lines = header + [line for block in blocks for line in block]
+    lines += ([""] if summary else []) + summary + [question]
+    if len(lines) <= _PROMPT_LINES:
+        return "\n".join(lines)
+    # Too tall to be shown whole: the names with nothing to say beside them share lines,
+    # and the blank line goes.
+    lines, names = list(header), []
+    for report, block in zip(reports, blocks):
+        name = "  " + _label(report["resolved_identity"])
+        if report in clean and block == [name]:
+            names.append(name.strip())
+        else:
+            lines += block
+    lines += _wrap("   ".join(names), "  ", "  ") if names else []
+    return "\n".join(lines + summary + [question])
+
+
+def _prompt_too_tall(root, reports, verdicts) -> dict | None:
+    """A denial for an approve whose prompt Claude Code would fold: the user would
+    approve a package, or a reason against one, without seeing it."""
+    height = len(_render_approval(reports, verdicts).split("\n"))
+    if height <= _PROMPT_LINES or len(reports) < 2:
+        return None
+    ids = [r["review_id"] for r in reports]
+    half = (len(ids) + 1) // 2
+    return _decision(
+        "deny",
+        f"PACKAGE_GUARD_UNSUPPORTED: the prompt for this approve is {height} lines and Claude "
+        f"Code shows the user {_PROMPT_LINES}, so a package or a reason would be hidden. Nothing "
+        "was approved. Split it: run these one after another, each as a simple standalone "
+        "command (no `cd`, no `&&`):\n"
+        + _command_lines([store.cli_command(root, "approve", " ".join(part))
+                          for part in (ids[:half], ids[half:])]),
+    )
 
 
 def _render_decline(reports) -> str:
@@ -3145,33 +4849,104 @@ def _mixed_in_batch(root, reports, verdicts) -> dict | None:
     return _decision("deny", "\n".join(lines))
 
 
-# What Claude may run of `cli.py mode`: show it, or turn the guard back on.
+# What Claude may run of `cli.py mode`: show it, or turn the guard back on. These
+# are the `mode` arguments, so `status`, `on` and `on --team` are checked here too,
+# after `mode.friendly_to_mode` has translated them.
 _MODE_CLAUDE_FORMS = ([], ["enforce"], ["enforce", "--project"])
+
+
+def _too_long(value) -> bool:
+    """A well-formed duration (`366d`) longer than `mode.MAX_DURATION`."""
+    match = pg_mode._DURATION.match(value)
+    if not match or int(match.group(1)) == 0:
+        return False
+    unit = {"m": "minutes", "h": "hours", "d": "days"}[match.group(2)]
+    return timedelta(**{unit: int(match.group(1))}) > pg_mode.MAX_DURATION
+
+
+def _friendly_args(tokens) -> str:
+    """The `mode` arguments after `warn`/`off`, said the way a person types them:
+    `--project` is `--team`, `--permanent` is `forever`, `--for 8h` is `8h`. Every
+    token is quoted, so what is shown cannot be read as shell syntax."""
+    out, i = [], 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token in ("--reason", "--for") and i + 1 < len(tokens):
+            value = tokens[i + 1]
+            plain = False
+            if token == "--for":
+                try:
+                    pg_mode.parse_duration(value)
+                    plain = True
+                except ValueError:
+                    # A length the CLI refuses is never shown: past a year it is `forever`,
+                    # and anything that is not a duration is left out.
+                    if _too_long(value):
+                        out.append("forever")
+                    i += 2
+                    continue
+            out.extend([shlex.quote(value)] if plain else [token, shlex.quote(value)])
+            i += 2
+            continue
+        out.append({"--project": "--team", "--permanent": "forever"}.get(token, shlex.quote(token)))
+        i += 1
+    return " ".join(out)
 
 
 def _mode_cli_decision(tail, root) -> dict:
     """`tail` is the raw tokens after `mode` (after `--root X` in the plugin
-    form), or None when the verb was not directly after cli.py. Never the
-    parsed argument list: that drops `--flags`, so `mode --reason enforce off`
-    would read as `enforce`."""
+    form), or None when the verb was not directly after cli.py; for `status`,
+    `on`, `warn` and `off` the caller has already translated them to the `mode`
+    arguments. Never the parsed argument list: that drops `--flags`, so
+    `mode --reason enforce off` would read as `enforce`."""
     if tail is not None and list(tail) in _MODE_CLAUDE_FORMS:
         return _decision("allow", "Package Guard: showing the mode." if not tail else
                          "Package Guard: turning the guard back on (enforce).")
     if tail and tail[0] in ("warn", "off"):
-        # The command handed to the user must be one the CLI accepts.
-        asked = shlex.join(tail) + ("" if "--reason" in tail else ' --reason "<why>"')
+        # The command handed to the user is the one they would type, and one the CLI
+        # accepts: it asks for the reason, so none is needed here.
+        command = store.human_command(root, tail[0], _friendly_args(tail[1:]))
+        if any(a == "--for" and _too_long(b) for a, b in zip(tail[1:], tail[2:])):
+            command += "\n  (durations stop at one year, so a longer one is shown as `forever`)"
     else:
-        asked = '<warn|off> --reason "<why>" [--for 8h | --permanent] [--project]'
+        command = store.human_command(root, "<warn|off>", "[8h|forever] [--team]")
     return _decision(
         "deny",
         "PACKAGE_GUARD_MODE_HUMAN_ONLY: only the user can turn Package Guard down, in their "
         "own terminal -- not through Claude, and not with `!`. Do not look for another way "
         "to do this. Tell the user, and if they want it, give them this command to run "
-        f"themselves from the project folder ({root}):\n"
-        f"  {store.human_command(root, 'mode', asked)}\n"
-        "Claude may run only `mode` (to show it) and `mode enforce [--project]` (to turn it "
-        "back on), exactly as:\n  "
-        f"{store.cli_command(root, 'mode', '').rstrip()}")
+        f"themselves from the project folder ({root}); it asks for a reason and a "
+        "typed confirmation:\n"
+        f"  {command}\n"
+        "Claude may run only `status` (to show it) and `on [--team]` (to turn it back on), "
+        "exactly as:\n  "
+        f"{store.cli_command(root, 'status', '').rstrip()}\n  "
+        f"{store.cli_command(root, 'on', '').rstrip()}\n"
+        "(`mode` and `mode enforce [--project]` are the same and still accepted.)")
+
+# What Claude may run of `cli.py env`: show it, or declare the bench test (which only
+# tightens). Declaring it dev is the user's alone.
+_ENV_CLAUDE_FORMS = ([], ["test"])
+
+
+def _env_cli_decision(tail, root) -> dict:
+    """`tail` is the raw tokens after `env`, or None when the verb was not directly
+    after cli.py. Never a parsed argument list, which drops `--flags`."""
+    if tail is not None and list(tail) in _ENV_CLAUDE_FORMS:
+        return _decision("allow", "Package Guard: showing the bench's environment." if not tail else
+                         "Package Guard: declaring this bench test.")
+    return _decision(
+        "deny",
+        "PACKAGE_GUARD_BENCH_HUMAN_ONLY: only the user can declare this bench `dev`, in their own "
+        "terminal -- not through Claude, and not with `!`. Do not look for another way to do "
+        "this. Tell the user, and if this bench is theirs alone (an sbx VM, not a bench others "
+        f"share), give them this command to run themselves from the project folder ({root}); it "
+        "asks for a typed confirmation:\n"
+        f"  {store.human_command(root, 'env', 'dev')}\n"
+        "Claude may run only `env` (to show it) and `env test`, exactly as:\n  "
+        f"{store.cli_command(root, 'env', '').rstrip()}\n  "
+        f"{store.cli_command(root, 'env', 'test').rstrip()}")
+
 
 # What Claude may run of `cli.py baseline` and `cli.py git-owners`. Read from the
 # raw tokens after the verb, never a parsed list that drops `--flags`.
@@ -3217,6 +4992,13 @@ def _baseline_plan_tokens_problem(tail):
     return "name an app (--app apps/<x>) or a GitHub URL and a ref"
 
 
+def _owner_trusts(root, app) -> bool:
+    """The plan of this app folder may be approved by owner trust: what the
+    denial tells the agent, not a decision; the plan decides."""
+    return (baseline.app_origin_owner(app) == baseline.TRUSTED_APP_OWNER and baseline.owner_trust_on(root)
+            and baseline.is_bench_app(app, root))
+
+
 def _baseline_cli_decision(verb, tail, root) -> dict:
     """The hook's decision for `cli.py baseline ...` and `cli.py git-owners ...`
    . `tail` is the raw tokens after the verb,
@@ -3234,6 +5016,8 @@ def _baseline_cli_decision(verb, tail, root) -> dict:
     # told to try them another way.
     if verb == "git-owners" and tail[:1] in (["add"], ["remove"]):
         return _baseline_human_only(root, "the git-owners allowlist is a person's to edit", tail, verb)
+    if verb == "baseline" and tail[:1] == ["trust"] and tail not in (["trust"], ["trust", "off"]):
+        return _baseline_human_only(root, "only a person turns owner trust on", tail, verb)
     if not pg_parser.FRAPPE_ENABLED:
         return _decision("deny", "PACKAGE_GUARD_UNSUPPORTED: Frappe baselines are not enabled in this release "
                                  "of Package Guard yet (planned for v1.12.0).")
@@ -3249,7 +5033,11 @@ def _baseline_cli_decision(verb, tail, root) -> dict:
         if why:
             return refuse(why)
         return _decision("allow", "Package Guard: planning a baseline. It fetches the commit from the app's own "
-                                  "URL and compiles without building; it writes a proposal and approves nothing.")
+                                  "URL and compiles without building; it writes a proposal, and approves only a "
+                                  "Frappe app's release while owner trust is on.")
+    if sub == "trust" and rest in ([], ["off"]):
+        return _decision("allow", "Package Guard: showing owner trust." if not rest else
+                         "Package Guard: turning owner trust off.")
     if sub == "list" and not rest:
         return _decision("allow", "Package Guard: listing baselines.")
     if sub in ("show", "export") and len(rest) == 1 and _BASELINE_ID_TOKEN.match(rest[0]):
@@ -3343,8 +5131,15 @@ def _bench_config_cli_decision(tail, root) -> dict:
 
 def _handle_cli(call, root, transcript_path=None) -> dict:
     subcommand, review_ids = call
+    if subcommand in pg_mode.FRIENDLY_VERBS:
+        # Spellings of `mode`: read the raw tokens as the `mode` arguments the CLI will
+        # see, so the short names are allowed and refused exactly where the long ones are.
+        return _mode_cli_decision(
+            None if review_ids is None else pg_mode.friendly_to_mode(subcommand, review_ids), root)
     if subcommand == "mode":
         return _mode_cli_decision(review_ids, root)
+    if subcommand == "env":
+        return _env_cli_decision(review_ids, root)
     if subcommand == "bench-config":
         return _bench_config_cli_decision(review_ids, root)
     if subcommand in ("baseline", "git-owners"):
@@ -3366,7 +5161,7 @@ def _handle_cli(call, root, transcript_path=None) -> dict:
                 or store.is_declined(root, report["resolved_identity"])
             ):
                 problems.append(f"{label} is not declined")
-            if subcommand == "revoke" and not store.is_vetted(root, report["resolved_identity"]):
+            if subcommand == "revoke" and not store.is_listed(root, report["resolved_identity"]):
                 problems.append(f"{label} is not vetted")
         if problems:
             return _decision(
@@ -3499,7 +5294,7 @@ def _handle_cli(call, root, transcript_path=None) -> dict:
     flagged = _flagged_in_batch(root, views, verdicts) or _mixed_in_batch(root, views, verdicts)
     if flagged:
         return flagged
-    return _decision("ask", _render_approval(views, verdicts))
+    return _prompt_too_tall(root, views, verdicts) or _decision("ask", _render_approval(views, verdicts))
 
 
 # ---------------------------------------------------------------------------
@@ -4099,7 +5894,11 @@ def _render_review_required(reports, root, deferred: int = 0) -> str:
     to the vetter first. Both paths are spelled out so the agent never has to
     infer one from the other.
     """
-    blocks = ["PACKAGE_GUARD_REVIEW_REQUIRED"]
+    # Claude Code prints a denial under the words "hook error", in red. The first line
+    # tells the person reading it that nothing broke.
+    blocks = ["PACKAGE_GUARD_REVIEW_REQUIRED: not an error. "
+              + (f"{len(reports)} packages need" if len(reports) != 1 else "1 package needs")
+              + " the user's approval before installing. Nothing was installed."]
     established, unresolved = [], []
     for report in reports:
         identity = report["resolved_identity"]
@@ -4123,23 +5922,37 @@ def _render_review_required(reports, root, deferred: int = 0) -> str:
     established_ids = " ".join(r["review_id"] for r in established)
     blocks += [
         "",
-        "STOP. Do not run any other install, npx, pip, or uv package command.",
+        "STOP. Do not run any other install, npx, pip, or uv package command. One exception: "
+        "if the task needs packages this command did not name (a dev group, another package "
+        "manager), run that install now, before any approve. It installs nothing and opens "
+        "their reviews, so the user answers one prompt for all of them.",
     ]
     split = (f"At most {_APPROVE_BATCH_MAX} ids fit one approve, so run these one after another, "
              "each exactly as written and as a simple standalone command (no `cd`, no `&&`)")
+    # With both kinds in one denial the user is asked once: the established ids wait for the
+    # vetter and go into the same approve as its RECOMMEND ids. Only when all of them fit one
+    # approve: over the cap the established ids keep their own approve, split as before.
+    researched = sum(1 for r in unresolved if not _lookalike_of(r))
+    together = (bool(established) and researched > 0
+                and len(established) + researched <= _APPROVE_BATCH_MAX)
     if established:
         commands = _approve_commands(root, [r["review_id"] for r in established])
         intro = (
-            f"ESTABLISHED ids [{established_ids}]: recommended, and approved first. The hook's own "
+            f"ESTABLISHED ids [{established_ids}]: recommended. The hook's own "
             "checks hold (age, releases, weekly "
             "downloads, repository manifest, no near-name giant, no install script, no advisory, "
             "not fresh unless an attested release continues its publisher). No vetter is needed. "
             "State in one line per package whether "
             "it is the mainstream choice for its purpose and name a successor if you know one, then ")
-        blocks += ([intro + "run ONE approve command with these ids, exactly as written and as a "
-                    f"simple standalone command (no `cd`, no `&&`): {commands[0]}"]
-                   if len(commands) == 1 else
-                   [intro + f"approve them. {split}:", _command_lines(commands)])
+        if together:
+            blocks += [intro + "wait for the vetter below and approve these ids together with its "
+                       "RECOMMEND ids, in ONE approve, so the user answers one prompt for all of "
+                       "them. Do not approve them on their own first."]
+        else:
+            blocks += ([intro + "run ONE approve command with these ids, exactly as written and as a "
+                        f"simple standalone command (no `cd`, no `&&`): {commands[0]}"]
+                       if len(commands) == 1 else
+                       [intro + f"approve them. {split}:", _command_lines(commands)])
     if unresolved:
         # The hook's own near-name signal is known now; the vetter's verdicts
         # are not. A lookalike id is kept out of the batch command, because
@@ -4147,7 +5960,7 @@ def _render_review_required(reports, root, deferred: int = 0) -> str:
         alone = [r["review_id"] for r in unresolved if _lookalike_of(r)]
         batch = [r["review_id"] for r in unresolved if not _lookalike_of(r)]
         blocks += [
-            ("NEXT ACTION (mandatory)" if not established else "UNRESOLVED ids, in parallel")
+            ("NEXT ACTION (mandatory)" if not established else "UNRESOLVED ids")
             + ": Agent tool -> subagent_type: package-vetter, ONCE, passing all "
             f"review ids [{unresolved_ids}], the intended purpose of each package, and the requirement.",
             # The vetter inherits the session's working directory, which is a
@@ -4164,8 +5977,12 @@ def _render_review_required(reports, root, deferred: int = 0) -> str:
                 "THEN approve in this order, never both kinds in one approve, each exactly as "
                 "written with the ids filled in and as a simple standalone command (no `cd`, no "
                 f"`&&`), at most {_APPROVE_BATCH_MAX} ids per approve:",
-                "  1. the RECOMMEND ids, together: "
-                + store.cli_command(root, "approve", "<RECOMMEND ids>"),
+                ("  1. the ESTABLISHED ids above and the RECOMMEND ids, together (the "
+                 "ESTABLISHED ids alone when nothing is RECOMMEND): "
+                 + store.cli_command(root, "approve", f"{established_ids} <RECOMMEND ids>")
+                 if together else
+                 "  1. the RECOMMEND ids, together: "
+                 + store.cli_command(root, "approve", "<RECOMMEND ids>")),
                 "  2. then the NEEDS_HUMAN_REVIEW ids, together: "
                 + store.cli_command(root, "approve", "<NEEDS_HUMAN_REVIEW ids>"),
                 "Before step 2, give the user ONE short chat line per NEEDS_HUMAN_REVIEW package: "
@@ -4251,6 +6068,12 @@ def _advance_watermark(event: dict, root, environments=None) -> None:
             command=(event.get("tool_input") or {}).get("command") or None,
             session_started=transcript.session_started(event.get("transcript_path")),
             environments=environments,
+            # A shared-cache entry seen between commands is a finding only when another
+            # command of this project is in flight or a background one was started
+            #; otherwise it is a notice.
+            may_raise_shared=lambda: bool(
+                store.live_inflight(root, exclude=event.get("tool_use_id"))
+                or transcript.background_started(event.get("transcript_path"))),
         )
     except Exception as exc:  # noqa: BLE001 - see the docstring
         print(
@@ -4349,7 +6172,7 @@ def _cooldown_note(report) -> list:
     ]
 
 
-def _unspent_approvals(root, installed, parsed, session_id, covered=()) -> list:
+def _unspent_approvals(root, installed, parsed, session_id, covered=(), scopes=None) -> list:
     """Identities THIS session approved and never put on disk.
 
     The mirror image of reconciliation. That layer asks "is anything installed
@@ -4365,14 +6188,21 @@ def _unspent_approvals(root, installed, parsed, session_id, covered=()) -> list:
 
     `installed is None` means the watermark advance failed, so there is no disk
     view; that reads as unknown and names nothing. `covered` carries the
-    (ecosystem, name) pairs a gated manifest declares, so the command that is
+    (ecosystem, name) pairs a gated manifest declares, and the packages a bench
+    install verb installs for the apps' own declarations, so the command that is
     about to install them does not report them as unspent.
+
+    `installed` is the reconciliation's view, which leaves out what an approval
+    already explains (a bench's env shows only what nothing covers) and what no
+    manifest declares. So an identity still unspent by it is looked for where the
+    project installs (`disk_guard.present`, the advance's `scopes`) before it is
+    named: an approved package on disk is a spent approval, however it got there.
     """
     if installed is None or not session_id:
         return []
     on_disk = {(p.ecosystem, p.name, p.version) for p in installed}
     touched = {(r.ecosystem, r.name) for r in parsed.requests} | set(covered)
-    labels = []
+    unspent = []
     for entry in store.load_vetted(root)["packages"]:
         identity = (entry["ecosystem"], entry["name"], entry["version"])
         if identity in on_disk or identity[:2] in touched:
@@ -4384,8 +6214,65 @@ def _unspent_approvals(root, installed, parsed, session_id, covered=()) -> list:
         except store.StoreError:
             continue
         if report.get("session_id") == session_id:
-            labels.append("%s:%s@%s" % identity)
-    return sorted(labels)
+            unspent.append(identity)
+    if unspent and scopes is not None:
+        try:
+            here = disk_guard.present(root, scopes, unspent, project_root=root)
+        except Exception:  # noqa: BLE001 - an advisory: a disk it cannot read changes nothing
+            here = set()
+        unspent = [identity for identity in unspent if identity not in here]
+    return sorted("%s:%s@%s" % identity for identity in unspent)
+
+
+def _unspent_note(root, labels, scopes) -> str:
+    """The advisory for `labels` (from `_unspent_approvals`): what installs them in this project. A
+    Python package a custom app of a bench declares is installed by `bench setup requirements`; any
+    other by the retry line of the review that approved it. Only the release bench would install
+    counts: a name the approved baselines pin gets that release whoever declares it, an exact pin its
+    own release, and a range the approved release `apply` pins for it. An upstream app's packages are
+    the baseline's, and a custom app's JavaScript package is added with `yarn add` (every yarn run in
+    a Yarn Classic app, bench's included, is refused until the lock has it), so neither counts."""
+    installs, ranged = set(), set()
+    for scope in scopes or ():
+        if scope.kind != "bench-env":
+            continue
+        try:
+            apps = bench_config.bench_apps(scope.directory)
+            names = tuple(sorted(bench_gate.local_names(scope.directory, apps)))
+        except Exception:  # noqa: BLE001 - an advisory: what cannot be read is named the general way
+            continue
+        pins = None
+        for app in apps:
+            try:
+                if baseline.covering(root, app, names)["kind"] != "custom":
+                    continue
+                if pins is None:
+                    pins = baseline._bench_pins(root, app)["runtime"]
+                for ecosystem, name, version, _where in baseline.declared_dependencies(app, names)[0]:
+                    if ecosystem != "pypi":
+                        continue
+                    if name in pins or version is not None:
+                        installs.add((name, pins.get(name, version)))
+                    else:
+                        ranged.add(name)
+            except Exception:  # noqa: BLE001 - as above, for this app alone
+                continue
+
+    def by_bench(label):
+        ecosystem, rest = label.split(":", 1)
+        name, version = rest.rsplit("@", 1)
+        return ecosystem == "pypi" and ((name, version) in installs or name in ranged)
+    in_bench = [label for label in labels if by_bench(label)]
+    others = [label for label in labels if label not in in_bench]
+    what = []
+    if in_bench:
+        what.append(f"`bench setup requirements` for {', '.join(in_bench)}, which a custom app of this bench "
+                    "declares")
+    if others:
+        what.append(f"the retry line of the review that approved {', '.join(others)}")
+    return ("Approved in this session and not installed: " + ", ".join(labels) + ". What installs "
+            + ("it" if len(labels) == 1 else "them") + ": " + "; ".join(what) + ". Run that, or tell the "
+            "user you did not — do not report a package as installed on the strength of its approval.")
 
 
 def _unreviewed_on_disk(findings, root) -> dict:
@@ -4724,6 +6611,16 @@ def _yarn_run_denial(run, directory, cwd) -> dict | None:
     return _yarn_word_denial(flavour, word, run.flags, directory)
 
 
+def _retried_as(report, request) -> dict:
+    """An open review this command reuses, with this command's retry. The stored report keeps
+    the retry of the command that opened it (another manager, another flag, another install);
+    printed as it is, it would tell the agent to run that command instead."""
+    if not report.get("retry_command"):
+        return report
+    return dict(report, retry_command=vetting._retry_command(
+        request, report["resolved_identity"]["version"]))
+
+
 def _manager_pin_denial(kind, directory, root, event, pin_required=True):
     """A denial when the manager `kind` would run a pinned release nobody reviewed, or
     when the pin cannot be read; None when it is fine (or there is no pin to review).
@@ -4839,6 +6736,234 @@ def _remove_denial(run, directory, root, cwd=None) -> dict | None:
     return _dependency_builds_check(directory, root, kind, removing=True)
 
 
+# The entries that make a folder the one pnpm runs a script in: it walks up from the shell's
+# directory to the first folder holding any of them, and never on to a workspace root.
+_PNPM_PROJECT_MARKERS = ("node_modules", "package.json", "package.json5", "package.yaml",
+                         "pnpm-workspace.yaml")
+# The manifests pnpm reads besides package.json, which Package Guard does not read.
+_PNPM_OTHER_MANIFESTS = ("package.json5", "package.yaml")
+
+
+def _entries(folder) -> set:
+    """The names in `folder`, exactly as the folder spells them (an empty set when unreadable)."""
+    try:
+        return set(os.listdir(folder))
+    except OSError:
+        return set()
+
+
+def _script_folder(kind, cwd, root) -> tuple:
+    """(folder, None) of the package.json whose scripts `kind` runs from `cwd`, or (None, why).
+
+    pnpm: a working directory named node_modules is left for its parent first, and that parent is
+    the folder; otherwise the first folder up that holds one of `_PNPM_PROJECT_MARKERS`, named
+    exactly as pnpm lists them (`Package.json` is no marker, on a disk that ignores case too).
+    The folder must hold `package.json`, exactly, and neither of `_PNPM_OTHER_MANIFESTS`.
+    Yarn: the nearest folder where the file system finds `package.json`, which is how Yarn looks
+    (so a disk that ignores case finds `Package.json` for both). Neither moves on to a workspace
+    root."""
+    if kind == "pnpm":
+        real = Path(os.path.realpath(cwd))
+        if real.name == "node_modules":
+            while real.name == "node_modules":
+                real = real.parent
+            folder = real if _within(real, root) else None
+        else:
+            folder = next((Path(candidate) for candidate in _upward(cwd, root)
+                           if _entries(candidate) & set(_PNPM_PROJECT_MARKERS)), None)
+    else:
+        folder = next((Path(candidate) for candidate in _upward(cwd, root)
+                       if os.path.lexists(Path(candidate) / "package.json")), None)
+    if folder is None:
+        return None, f"there is no package.json {kind} would read at or above {cwd} in this project"
+    if kind == "pnpm":
+        entries = _entries(folder)
+        other = [name for name in _PNPM_OTHER_MANIFESTS if name in entries]
+        if other:
+            return None, (f"pnpm runs it in {folder}, which has {other[0]}: pnpm reads its scripts "
+                          "there and Package Guard does not")
+        if "package.json" not in entries or not (folder / "package.json").is_file():
+            return None, f"pnpm runs it in {folder}, which has no package.json"
+    elif not (folder / "package.json").is_file():
+        return None, f"{kind} runs it in {folder}, which has no package.json"
+    return folder, None
+
+
+def _shorthand_problem(run, cwd, root) -> str | None:
+    """Why `run` (a script shorthand) is not a run of a script Package Guard can see, or None.
+
+    The folder is the manager's own (`_script_folder`). The script must be a string with
+    something in it: pnpm reads an empty one as no script and runs the word as a command
+    (`pnpm exec`), and with one of only spaces either manager runs the rest of the line as the
+    command."""
+    folder, problem = _script_folder(run.kind, cwd, root)
+    if problem:
+        return problem
+    body = _root_scripts(folder).get(run.script)
+    if not isinstance(body, str) or not body.strip():
+        return (f"{folder / 'package.json'} has no `{run.script}` script"
+                + (" with a command in it" if isinstance(body, str) else ""))
+    return None
+
+
+def _script_shorthand_denial(run, cwd, root) -> dict | None:
+    """`pnpm build` / `yarn test` is `run` of that script only when the package.json the manager
+    reads has it (`_shorthand_problem`). Otherwise pnpm would run a binary or a shell command of
+    that name (`pnpm exec`) and Yarn a binary: the unknown word is refused as it always was."""
+    problem = _shorthand_problem(run, cwd, root)
+    if problem is None:
+        return None
+    hint = ((pg_parser.verbs.lookup(run.kind) or {}).get("unknown_hint")
+            or f"use {run.kind} run <script>")
+    return _decision("deny", (
+        f"PACKAGE_GUARD_UNSUPPORTED: unrecognized {run.kind} subcommand {run.script!r}; {hint}. "
+        f"{problem[0].upper() + problem[1:]}, and Package Guard reads `{run.kind} {run.script}` as "
+        "that script only when it is there and the word is not one of the manager's own "
+        "commands."))
+
+
+def _script_call_folders(kind, cwd, root) -> tuple:
+    """([folder, ...], None) holding the package.json whose scripts `kind` may run from `cwd`,
+    or ([], why). pnpm and Yarn: their own folder (`_script_folder`). npm and Bun: the nearest
+    package.json and the project npm acts on (`_npm_project`, which climbs to a workspace root),
+    both, since which of them a workspace member's script comes from is the manager's call."""
+    if kind in ("pnpm", "yarn"):
+        folder, problem = _script_folder(kind, cwd, root)
+        return ([folder], None) if folder is not None else ([], problem)
+    nearest, _problem = _script_folder("yarn", cwd, root)
+    folders = []
+    for folder in (nearest, _npm_project(cwd, root)):
+        if folder is not None and os.path.realpath(folder) not in {os.path.realpath(f) for f in folders}:
+            folders.append(Path(folder))
+    if not folders:
+        return [], f"there is no package.json {kind} would read at or above {cwd} in this project"
+    return folders, None
+
+
+def _appended_problem(body, call) -> str | None:
+    """Why the script `body`, with `call`'s more words appended the way the manager appends them,
+    may run what Package Guard has not checked, or None.
+
+    It is read with the words as the manager passes them (each one word) and as the shell gave
+    them, each with and without a leading `--`, so no manager's quoting or `--` rule is assumed.
+    A word the shell builds (`$X`) stays one, and is read the way the guard reads it in a line
+    typed bare.
+    Refused: a body that ends in `;`, `&`, `|` or `\\` (the words then start a new command), one
+    whose last word is built when it runs (`$X`, `$(...)`), one the guard cannot lex, and one
+    that with the words is anything but inert: a package operation, a runner, a refusal of the
+    guard's own (`npx` with `cowsay` after it, `env` with `npm install x`)."""
+    text = body.rstrip()
+    if text.endswith((";", "&", "|", "\\")):
+        return f"it ends in `{text[-1]}`, so the words after the script name start a command of their own"
+    segments, lexed = pg_shell.segment(body)
+    if not lexed:
+        return "Package Guard cannot read it"
+    last = [word for segment in segments for word in segment.words][-1:]
+    if last and last[0].dynamic and last[0].text[:1] in ("$", "`"):
+        return (f"its last word, `{last[0].text}`, is built when it runs, so the words after it "
+                "may be a command")
+    variants = []
+    for words in (call.args, call.raw):
+        for variant in (tuple(words), tuple(words[1:]) if words[:1] == ("--",) else None):
+            if variant is not None and variant not in variants:
+                variants.append(variant)
+    for variant in variants:
+        joined = (body + " " + " ".join(variant)).strip()
+        if not pg_parser._inert(pg_parser.parse_command(joined)):
+            return (f"with them it reads as `{joined}`, which is a package operation, a runner or "
+                    "something Package Guard refuses")
+    return None
+
+
+def _package_scripts(folder) -> dict | None:
+    """The `scripts` table of `folder`'s package.json as written, values of any type; {} when it
+    has none; None when the file cannot be read."""
+    try:
+        data = json.loads(pg_manifest.manifest_path(folder).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    return scripts if isinstance(scripts, dict) else {}
+
+
+# A pnpm script name written as a pattern (`/build:.*/`): pnpm runs every script it matches.
+_PNPM_SCRIPT_PATTERN = re.compile(r"/(?:\\/|[^/])+/[a-z]*")
+
+
+def _command_problem(call) -> str | None:
+    """Why `<name> <more words>` may run what was not checked, or None: Yarn and Bun run a
+    dependency's binary (Bun also a file) of that name when there is no such script, so the line
+    is read as that command, as `pnpm exec <name> ...` is."""
+    found = _appended_problem(shlex.quote(call.scripts[0]), call)
+    return (f"there is no `{call.scripts[0]}` script, so {call.kind} runs the binary of that name, "
+            f"and {found}") if found else None
+
+
+def _script_call_problem(call, cwd, root) -> str | None:
+    """Why running the script of `call` with its more words may run what was not checked, or
+    None. A script that exists is read with the words appended (`_appended_problem`); one that
+    is not a string or holds only whitespace is refused. With no script of that name each manager
+    does its own thing: npm and pnpm fail (`Missing script`; `start` runs `node server.js`), so
+    nothing is refused; Yarn and Bun run the binary of that name, read as a command
+    (`_command_problem`)."""
+    if call.unclear:
+        return call.unclear
+    if call.kind == "pnpm" and call.verb == "run" and _PNPM_SCRIPT_PATTERN.fullmatch(call.scripts[0]):
+        return (f"`{call.scripts[0]}` is a pattern, and pnpm runs every script it matches with "
+                "those words")
+    if call.kind == "yarn" and call.lookup == "binaries":
+        return _command_problem(call)   # `-B`: a binary, whatever the scripts
+    folders, problem = _script_call_folders(call.kind, cwd, root)
+    if call.kind == "yarn" and call.lookup == "top-level":
+        # `-T` takes the script from the top-level workspace, which may not be the folder read.
+        folders = folders + [Path(_npm_project(cwd, root))]
+    if problem:
+        if call.kind in ("pnpm", "yarn") and not problem.startswith("there is no package.json"):
+            return problem          # a manifest pnpm reads and Package Guard does not, or none
+        folders = []                # no project: npm, pnpm and Yarn fail; Bun runs a binary
+    present = False
+    for folder in folders:
+        scripts = _package_scripts(folder)
+        if scripts is None:
+            return f"{folder / 'package.json'} cannot be read"
+        names = [name for name in call.scripts if name in scripts]
+        if not names and call.kind in ("npm", "pnpm") and "start" in call.scripts \
+                and "start" not in scripts:
+            names, scripts = ["start"], dict(scripts, start="node server.js")
+        for name in names:
+            present = True
+            body = scripts[name]
+            if not isinstance(body, str) or not body.strip():
+                return (f"{folder / 'package.json'} has a `{name}` script with no command in it, "
+                        "so what the words after it would run cannot be read")
+            if call.kind == "yarn" and call.lookup == "top-level":
+                return (f"with `-T` Yarn may run the top-level workspace's `{name}` script, not "
+                        f"the one in {folder / 'package.json'}")
+            found = _appended_problem(body, call)
+            if found:
+                return f"the script `{name}` is `{body}` and {found}"
+    if present or call.kind in ("npm", "pnpm"):
+        return None
+    return _command_problem(call)
+
+
+def _script_calls_denial(parsed, event, root) -> dict | None:
+    """A script run with more words after its name (`parsed.script_calls`): the manager appends
+    them to the script's body, so the body decides what they run. Refused when that may be a
+    package operation or cannot be read (`_script_call_problem`); with no more words nothing is
+    read here, as before."""
+    cwd = event.get("cwd") or root
+    for call in parsed.script_calls:
+        problem = _script_call_problem(call, cwd, root)
+        if problem:
+            return _decision("deny", (
+                f"PACKAGE_GUARD_UNSUPPORTED: `{call.kind} {call.verb}` with words after the "
+                f"script name: {problem}. {call.kind} appends those words to the script and runs "
+                "it. Run the package command as its own command, or run the script without the "
+                "extra words."))
+    return None
+
+
 def _run_denial(parsed, event, root):
     """A pnpm, Bun or Yarn command that RUNS project code or only executes the manager
     (`parsed.runs`). It acquires nothing, like `npm run`, and the script's own text is not
@@ -4853,6 +6978,10 @@ def _run_denial(parsed, event, root):
         outside = _outside_project(targets, cwd, root)
         if outside:
             return outside
+        if run.script:
+            denial = _script_shorthand_denial(run, cwd, root)
+            if denial:
+                return denial
         synthetic = pg_parser.ParseResult(kind="ignore", runs=(run,))
         # Where the shell is AND where the project is: Bun reads the bunfig of the
         # directory it runs in, Yarn and pnpm walk up from it (A6).
@@ -4903,7 +7032,162 @@ def _pm_not_yet_readable(parsed) -> str | None:
             "(support lands in v1.10.0)")
 
 
+def is_own_guard_cli(command, root, cwd=None) -> bool:
+    """The command is exactly this project's own guard CLI, in the one form `evaluate`
+    hands to the CLI branch. The guard's own code writes no package cache, so such a
+    command is never recorded in flight and its PostToolUse is the one scan
+    where a shared-cache entry is a notice."""
+    try:
+        # Simple and standalone, as the guard prints it: shlex reads `&&` or `;` as one more
+        # token, so a compound command would otherwise pass for the CLI.
+        if not command or _UNSAFE_PATH_TOKEN.search(command):
+            return False
+        tokens = _split(command)
+        if not tokens:
+            return False
+        if store.plugin_mode():
+            return isinstance(_plugin_cli_call(tokens, root), tuple)
+        return bool(_guard_cli_call(tokens)) and _clean_project_cli(tokens, root, cwd)
+    except Exception:  # noqa: BLE001 - anything else is not the guard's CLI
+        return False
+
+
+def _record_inflight(event: dict, root, decision) -> None:
+    """note the command in `.inflight.json` unless it was denied or is the
+    guard's own CLI. Fails soft (`store.record_inflight`)."""
+    command = (event.get("tool_input") or {}).get("command") or None
+    out = (decision or {}).get("hookSpecificOutput") or {}
+    if out.get("permissionDecision") == "deny" or not command:
+        return
+    if is_own_guard_cli(command, root, event.get("cwd")):
+        return
+    store.record_inflight(root, event.get("tool_use_id"), event.get("session_id"), command)
+
+
+def _with_notice(decision, advanced):
+    """the one-line notice goes to the person only, as `systemMessage`."""
+    notice = disk_guard.render_notices(advanced.notices) if advanced is not None else ""
+    if not notice:
+        return decision
+    decision = decision if decision is not None else {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
+    decision["systemMessage"] = "\n".join(
+        part for part in (notice, decision.get("systemMessage")) if part)
+    return decision
+
+
+# ---------------------------------------------------------------------------
+# `cd <folder> && <the rest>`: the one supported way to act in a subfolder
+#
+# The gate reads manifests from the event's working directory, so a package command after a
+# directory change would be vetted against one folder and run in another; every such line is
+# refused by the parser. One form is plain enough to follow instead: the line starts with
+# `cd` and one literal path to a folder that exists inside the project, joined by `&&` to
+# the rest. The hook then judges the rest exactly as if the session were already in that
+# folder, which is a case the gate has always handled. Nothing is relaxed: every check
+# runs, from the folder the shell will be in.
+# ---------------------------------------------------------------------------
+
+# A line that names the guard itself keeps its own, stricter handling.
+_SUBFOLDER_NOT_FOR = re.compile(r"\.claude|cli\.py|package[-_]guard", re.IGNORECASE)
+
+
+def _subfolder_event(event: dict, root) -> dict | None:
+    """The event for the rest of `cd <folder> && <rest>`, with that folder as its working
+    directory, or None when the line is not that exact form."""
+    if event.get("tool_name") != "Bash":
+        return None
+    command = (event.get("tool_input") or {}).get("command")
+    if not isinstance(command, str) or _SUBFOLDER_NOT_FOR.search(command) or _rule_p_controls(command):
+        return None
+    cut = command.find("&&")
+    if cut < 0:
+        return None
+    rest = command[cut + 2:]
+    try:
+        whole, whole_ok = pg_shell.segment(command)
+        first, first_ok = pg_shell.segment(command[:cut])
+        after, after_ok = pg_shell.segment(rest)
+    except Exception:  # noqa: BLE001 - what cannot be read is not this form
+        return None
+    if not (whole_ok and first_ok and after_ok) or len(first) != 1 or not after:
+        return None
+    # The cut is where the lexer itself splits the line: the same commands on both sides.
+    texts = [[word.text for word in segment.words] for segment in whole]
+    if texts != [[word.text for word in segment.words] for segment in first + after]:
+        return None
+    if tuple(whole[1].opened_by) != ("&&",):
+        return None
+    cd = first[0]
+    if (cd.redirects or cd.substitutions or cd.had_heredoc or cd.background or len(cd.words) != 2
+            or any(word.dynamic or word.assign or word.glued_op for word in cd.words)):
+        return None
+    head, folder = cd.words
+    if head.quoted or head.text != "cd":
+        return None
+    path = folder.text
+    # The shell's `cd` takes `..` off the path as written, and the file system takes it
+    # off the link's target: with `link -> sub/deep`, `cd link/..` lands in the project
+    # root and not in `sub`. A path with a `..` component is not followed.
+    if (not path or path.startswith(("-", "~")) or "\\" in path
+            or ".." in path.split("/")):
+        return None
+    if os.environ.get("CDPATH") and not path.startswith(("/", "./", "../")):
+        return None  # the shell may look the name up somewhere else
+    if any(pg_parser._executable(segment.words[0].text, fold=False) in pg_parser.verbs.CD_COMMANDS
+           for segment in after if segment.words):
+        return None  # a second directory change: not followed
+    base = event.get("cwd") or str(root)
+    try:
+        target = os.path.realpath(os.path.join(base, path))
+        project = os.path.realpath(str(root))
+        if not os.path.isdir(target) or os.path.commonpath([project, target]) != project:
+            return None
+    except (OSError, ValueError):
+        return None
+    if _inside_guard_dir(root, target):
+        return None
+    inner = dict(event)
+    inner["tool_input"] = dict(event.get("tool_input") or {}, command=rest.strip())
+    inner["cwd"] = target
+    return inner
+
+
+def _from_subfolder(decision, command, inner) -> dict | None:
+    """A refusal of the rest names commands to run instead; say where they belong."""
+    out = (decision or {}).get("hookSpecificOutput") or {}
+    if out.get("permissionDecision") != "deny":
+        return decision
+    prefix = command[:command.find("&&") + 2].strip()
+    # Each retry runs where this line would have: the denied line never ran, so the shell is
+    # still where it was.
+    reason = re.sub(r"(?m)(^|  )retry: (?=\S)", lambda m: f"{m.group(1)}retry: {prefix} ",
+                    out.get("permissionDecisionReason", ""))
+    out["permissionDecisionReason"] = (
+        f"{reason}\n\nPackage Guard read this line from "
+        f"{inner['cwd']}. Keep `{prefix}` in front of the command you run next.")
+    return decision
+
+
 def evaluate(event: dict, root) -> dict | None:
+    seen = {}
+    inner = _subfolder_event(event, root)
+    judged = inner or event
+    decision = _evaluate(judged, root, seen)
+    if event.get("tool_name") == "Bash":
+        # Rule P: every allow passes here, whichever path computed it.
+        command = (judged.get("tool_input") or {}).get("command")
+        why = _rule_p_problem(command, root, judged.get("cwd"), store.plugin_mode(), decision)
+        if why:
+            decision = _without_allow(decision, why)
+    if inner is not None:
+        decision = _from_subfolder(decision, event["tool_input"]["command"], inner)
+    if "advanced" in seen:
+        decision = _with_notice(decision, seen["advanced"])
+        _record_inflight(event, root, decision)
+    return decision
+
+
+def _evaluate(event: dict, root, seen: dict) -> dict | None:
     tool = event.get("tool_name")
     if isinstance(tool, str) and tool.lower() == "powershell":
         return _powershell_refusal()
@@ -4921,24 +7205,34 @@ def evaluate(event: dict, root) -> dict | None:
     # Parsing is pure, so it runs once, here: a Python environment the command
     # names is then part of the scan before the command runs. A parser failure
     # is retried below, where it fails closed as it always has.
+    # On a bench declared dev, a bench verb the table does not know (an app's own command)
+    # runs; everywhere else it is refused, as before (environment.py).
+    current = pg_environment.effective(root)
     try:
-        early = pg_parser.parse_command(command)
+        early = pg_parser.parse_command(
+            command, unknown_bench_verbs=current.name == "dev" and not current.problem)
     except Exception:  # noqa: BLE001 - see the comment
         early = None
     advanced = _advance_watermark(event, root, _command_environments(early, event, root))
+    seen["advanced"] = advanced
 
     try:
-        tokens = shlex.split(command)
+        tokens = _split(command)
     except ValueError:
         tokens = None
     plugin = store.plugin_mode()
-    if tokens and plugin:
+    # A line that starts with the CLI but is not the CLI alone: a read-only form followed by
+    # plain readers goes on to the checks every command gets; anything else is refused here.
+    chain = _cli_chain(command, tokens, root, event.get("cwd"), plugin, event.get("transcript_path"))
+    if isinstance(chain, dict):
+        return chain
+    if chain is None and tokens and plugin:
         outcome = _plugin_cli_call(tokens, root)
         if isinstance(outcome, dict):
             return outcome
         if outcome:
             return _handle_cli(outcome, root, event.get("transcript_path"))
-    elif tokens:
+    elif chain is None and tokens:
         call = _guard_cli_call(tokens)
         if call:
             if not _clean_project_cli(tokens, root, event.get("cwd")):
@@ -4953,27 +7247,58 @@ def evaluate(event: dict, root) -> dict | None:
                 # The raw tokens after the verb; None when the verb is not
                 # directly after cli.py (the parsed call skips `--flags`).
                 call = (call[0], tokens[7:] if tokens[6] == call[0] else None)
-            return _handle_cli(call, root, event.get("transcript_path"))
+            decision = _handle_cli(call, root, event.get("transcript_path"))
+            if decision["hookSpecificOutput"]["permissionDecision"] == "allow":
+                why = _project_allow_problem(command, tokens)
+                if why:
+                    return _decision(
+                        "deny",
+                        f"PACKAGE_GUARD_UNSUPPORTED: {why}. Run it as its own command, exactly as:\n  "
+                        f"{store.cli_command(root, call[0], '' if call[0] in _RAW_TAIL_VERBS else ' '.join(call[1])).rstrip()}")
+            return decision
 
     # The command names a guard CLI verb but was not recognised as a clean
     # standalone invocation above. Falling through would hand it to the normal
     # permission flow, where an auto-accept mode runs it with no human prompt —
-    # silently defeating the approval gate. Fail closed.
-    if _names_cli_verb(command, plugin):
-        return _decision(
-            "deny",
-            "PACKAGE_GUARD_UNSUPPORTED: a Package Guard CLI call (approve, decline, mode, ...) "
-            "must be a simple standalone command — not wrapped in a `cd`, `&&`, `;`, subshell, "
-            "or any other compound or dynamic shell syntax. Re-run it on its own, using this "
-            "absolute path so no directory change is needed:\n  "
-            f"{store.cli_command(root, '<approve|decline>', '<review-id> ...')}",
-        )
-    if _LAUNCHER_HINT.search(command) or _LAUNCHER_HINT.search(_SHELL_QUOTING.sub("", command)):
+    # silently defeating the approval gate. Fail closed. A read-only chain
+    # (`_cli_chain`) names only its own read-only verb and was checked there. The same
+    # holds for every other way the line can run this guard's CLI with such a verb: a
+    # relative path or a directory change into the guard's folder, `-m`, a link or a copy,
+    # and Python code that loads the guard's modules (`_names_cli_verb`).
+    shell_cwd = event.get("cwd") or (None if plugin else root)
+    reaches = _reaches_guard(command, shell_cwd, root, plugin) if chain is None else None
+    reach = (_names_cli_verb(command, plugin, event.get("cwd"), root, loose=reaches is not None)
+             if chain is None else None)
+    if reach:
+        if (reach.verb in ("warn", "off", "mode") or _MODE_DOWN_HINT.search(command)
+                or _MODE_DOWN_HINT.search(_SHELL_QUOTING.sub("", command))):
+            return _mode_cli_decision(None, root)
+        if reach.how == "named":
+            return _decision(
+                "deny",
+                "PACKAGE_GUARD_UNSUPPORTED: a Package Guard CLI call (approve, decline, mode, ...) "
+                "must be a simple standalone command — not wrapped in a `cd`, `&&`, `;`, subshell, "
+                "or any other compound or dynamic shell syntax. Re-run it on its own, using this "
+                "absolute path so no directory change is needed:\n  "
+                f"{store.cli_command(root, '<approve|decline>', '<review-id> ...')}",
+            )
+        return _reach_decision(reach, root, event.get("transcript_path"))
+    owns = _own_clis(root, plugin)
+    if _runs_launcher(command, shell_cwd, owns, loose=reaches is not None):
         return _decision(
             "deny",
             "PACKAGE_GUARD_UNSUPPORTED: `pg` and `run.sh … cli.py` are how the user runs "
             "Package Guard in their own terminal; Claude does not run them. Use the CLI "
             "exactly as:\n  "
+            f"{store.cli_command(root, '<subcommand>', '...')}",
+        )
+
+    if _runs_cli_blind(command, shell_cwd, owns, loose=reaches is not None):
+        return _decision(
+            "deny",
+            "PACKAGE_GUARD_UNSUPPORTED: Package Guard's CLI is run only as one plain command "
+            "with its subcommand written right after cli.py, so the user's prompt can be "
+            "shown. Not through xargs, a pipe or a value built at run time. Use exactly:\n  "
             f"{store.cli_command(root, '<subcommand>', '...')}",
         )
 
@@ -5013,7 +7338,68 @@ def evaluate(event: dict, root) -> dict | None:
             f"{store.cli_command(root, '<approve|decline|undecline|revoke>', '<review-id> ...')}",
         )
 
+    if chain is None:
+        place = _cd_into_guard(command, shell_cwd, root, plugin)
+        if place is not None:
+            return _decision("deny", _cd_refusal(place, root))
+    # The line rule: whatever it spells, a line that may run code and reaches the guard's
+    # code or state is refused, but the printed forms (decided above) and the CLI showing
+    # a review by a literal path.
+    # A line the gate refuses anyway keeps the gate's own reason, which names the form to
+    # use; only in enforce, where that refusal stands.
+    gate_refuses = (early is not None and early.kind == "unsupported"
+                    and pg_mode.effective(root).mode == "enforce")
+    if (reaches and chain is None and not gate_refuses and _runs_code(command)
+            and not _read_only_cli_line(command, shell_cwd, root, plugin)):
+        return _decision("deny", _line_refusal(reaches, root))
+
+    environment = _bench_environment_decision(root, command, early)
+    if environment is not None:
+        return environment
     return _with_mode(event, root, command, early, advanced)
+
+
+def _bench_environment_decision(root, command: str, early) -> dict | None:
+    """The bench gate by environment (environment.py), before the mode, so no mode changes it.
+
+    A destructive command (`environment.DESTRUCTIVE`) is refused in every environment. In
+    `test`, the default, every other `bench` call is refused too; in `dev` it goes on to the
+    package checks as before. A command the parser failed on is refused in `test` when its
+    text has a `bench` word, since its calls could not be read."""
+    calls = early.bench_calls if early is not None else ()
+    unread = early is None and pg_parser._BENCH_WORD.search(command)
+    if not calls and not unread:
+        return None
+    shown = command if len(command) <= 400 else command[:400] + " ..."
+    for call in calls:
+        found = pg_environment.destructive(call)
+        if found:
+            verb, what = found
+            return _decision(
+                "deny",
+                f"PACKAGE_GUARD_BENCH_HUMAN_ONLY: `{verb}` {what}. Package Guard leaves it to the "
+                "user in every environment, dev included. Do not look for another way to run it "
+                "(another wrapper, `python -m frappe.utils.bench_helper`, the database directly). "
+                "Tell the user the exact command and let them run it themselves, in their own "
+                "terminal (it may ask for a password):\n"
+                f"  {shown}")
+    current = pg_environment.effective(root)
+    if current.name == "dev" and not current.problem:
+        return None
+    unreadable = (f" The environment file could not be read ({current.problem}), so the bench "
+                  "reads as test." if current.problem else "")
+    return _decision(
+        "deny",
+        "PACKAGE_GUARD_BENCH_HUMAN_ONLY: this bench is in the test environment, which several "
+        "developers may share, so Claude runs no `bench` or frappe command here, read-only ones "
+        "included: on a shared bench each can change the site, apps or processes everyone uses."
+        f"{unreadable} Do not look for another way to run it (another wrapper, `python -m "
+        "frappe.utils.bench_helper`, the database or the processes directly). Tell the user the "
+        "exact command and let them run it themselves, with `! <command>` in Claude Code or in "
+        "their own terminal; read the files under sites/ instead where that is enough:\n"
+        f"  {shown}\n"
+        "If this bench is the user's alone (an sbx VM), they can declare it dev in their own "
+        f"terminal with: {store.human_command(root, 'env', 'dev')}")
 
 
 def _join_output(decision: dict | None, message: str, context: str) -> dict:
@@ -5174,11 +7560,13 @@ def _exclusive_denial(parsed, event, classic=False) -> dict | None:
     return None
 
 
-def _bench_requests(unreviewed, command, app=None):
+def _bench_requests(unreviewed, command, app=None, rerun=""):
     """PackageRequests for the declared dependencies of a custom app that are not exact vetted
     pins, so the ordinary review path asks for each one. A Python requirement with a range
     (`flit_core >=3.4,<4`) is reviewed at the newest release the range admits, never at the newest
-    release there is."""
+    release there is. Each retries as the bench command that found it (`rerun`, else the line):
+    the package is the app's, and bench installs it into the bench's env; a bare `pip install`
+    may find no pip, or another environment."""
     requests = []
     for ecosystem, name, version, _where in unreviewed:
         spec = f"=={version}" if (version and ecosystem == "pypi") else version
@@ -5191,7 +7579,7 @@ def _bench_requests(unreviewed, command, app=None):
             manager="bench", operation="install", ecosystem=ecosystem,
             name=name, display_name=name, requested_spec=spec, exact_version=version,
             registry=pg_parser.NPM_REGISTRY if ecosystem == "npm" else pg_parser.PYPI_REGISTRY,
-            original_command=command))
+            original_command=command, rerun=rerun or command))
     return requests
 
 
@@ -5217,9 +7605,10 @@ def _installs_app(scope) -> bool:
     return scope.verb in ("update-requirements", "new-app")
 
 
-def _developer_mode_denial(scope, bench, coverings, involved) -> str:
+def _developer_mode_denial(scope, bench, coverings, involved, root=None) -> str:
     """The refusal text when `developer_mode` is on (or cannot be read, which counts as on) and the install would
-    also install development dependencies that no approved baseline pins; else ""."""
+    also install development dependencies that no approved baseline pins; else "". For `new-app` it ends with
+    the whole route that creates the app (`_new_app_route`)."""
     on, unreadable = bench_gate.developer_mode(bench)
     if not on:
         return ""
@@ -5230,17 +7619,44 @@ def _developer_mode_denial(scope, bench, coverings, involved) -> str:
         return ""
     state = (f"{unreadable}, so Package Guard treats developer_mode as on" if unreadable
              else "developer_mode is on in this bench (sites/common_site_config.json)")
-    return (
+    text = (
         f"{state}. While it is on, bench also installs the development dependencies (test tools such as hypothesis) "
         "of every app it installs, from the registry, at whatever release is newest, and the approved baseline does "
         "not pin them: "
         + "; ".join(f"{name}{f' ({bid})' if bid else ''}: {why.rstrip('.')}" for name, bid, why in gaps[:4])
-        + ". So this command is not run. To go on, turn developer_mode off for the install, run the command, "
-        "then turn it back on: `bench set-config -g developer_mode 0`, then this command, then "
-        "`bench set-config -g developer_mode 1`. Nothing was installed.")
+        + ". So this command is not run. Nothing was installed.")
+    if scope.verb == "new-app":
+        return text + " " + _new_app_route(scope, root)
+    return text + (" To go on, turn developer_mode off for the install, run the command, then turn it back on: "
+                   "`bench set-config -g developer_mode 0`, then this command, then "
+                   "`bench set-config -g developer_mode 1`.")
 
 
-def _bench_scope_check(scope, parsed, event, root, cwd, command, yarn_targets=None, notes=None):
+def _new_app_route(scope, root) -> str:
+    """The commands that create an app on a bench whose developer_mode is on, in order. bench installs the app
+    it has just made with uv, and the guard's uv.toml lets uv build only the apps it lists, so the name is
+    listed first (`bench-config apply --new-app`, unless the last `apply` already named it); the install then
+    runs with developer_mode off, so no development dependency of the new app is fetched."""
+    name = scope.name or "<app>"
+    try:
+        listed = {bench_config._normalize(n) for n in bench_config.read_options(root).get("new_apps") or []}
+    except bench_config.BenchConfigError:
+        listed = set()
+    steps = []
+    if bench_config._normalize(name) not in listed:
+        steps.append(f"`{store.cli_command(root, 'bench-config', 'apply --new-app ' + name).rstrip()}` (it lets uv "
+                     f"build the app `bench new-app` is about to create; the user answers its prompt)")
+    steps += ["`bench set-config -g developer_mode 0`", f"`bench new-app {name}`",
+              "`bench set-config -g developer_mode 1`"]
+    return ("Create the app with these commands, each on its own, in this order and with no other "
+            "`bench-config apply` between them: "
+            + "; ".join(f"({i}) {step}" for i, step in enumerate(steps, 1))
+            + ". The next bench install then asks for `bench-config apply` once more, which lists the new app "
+            "like any other app of the bench.")
+
+
+def _bench_scope_check(scope, parsed, event, root, cwd, command, yarn_targets=None, notes=None,
+                       declared=None):
     """(denial or None, [PackageRequest] still to review, [{"app", "baseline"}] covered).
 
     The order of design section 6, with coverage before the files: the files are recomputed from
@@ -5251,7 +7667,11 @@ def _bench_scope_check(scope, parsed, event, root, cwd, command, yarn_targets=No
     `yarn install` there would get: the source check on the lock, the review of every direct
     dependency, the OSV check of the whole tree, the `.npmrc` chain. An upstream app's lock is the
     baseline's (its manifest digests are checked above), and gets the same executable and `.npmrc`
-    checks."""
+    checks.
+
+    `declared` (a list, filled in) receives the (ecosystem, name) of every dependency a custom app
+    this verb installs declares, vetted exact pins included: those are not in the returned requests,
+    and the unspent-approval note must not name what this very command installs."""
     env_install = scope.verb == "env-install"
     runner = scope.verb in ("build", "update-run")
 
@@ -5359,6 +7779,19 @@ def _bench_scope_check(scope, parsed, event, root, cwd, command, yarn_targets=No
         label = Path(app).name
         if covering["kind"] == "baseline":
             covered.append({"app": str(app), "baseline": covering["baseline"]["id"]})
+        elif covering["kind"] == "audit":
+            return deny("PACKAGE_GUARD_BASELINE_REQUIRED", (
+                f"apps/{label}'s approved baseline {covering['baseline']['id']} was last checked against OSV more than "
+                f"a day ago, and an approval counts only while that check is fresh. Run "
+                f"`{store.cli_command(root, 'audit', '').rstrip()}` (it asks OSV about every approved package again; it "
+                "approves nothing and needs no one), then run this command again. Do not plan the app again."))
+        elif covering["kind"] == "upstream-uncovered" and _owner_trusts(root, app):
+            return deny("PACKAGE_GUARD_BASELINE_REQUIRED", (
+                f"apps/{label} is not covered by an approved baseline: "
+                + "; ".join(covering["reasons"][:3])
+                + f". It is a Frappe app, and owner trust is on: run {_bench_plan_command(root, label)}. The plan "
+                "approves a release of it by itself; tell the user in one line, then run this command again. "
+                "Do not install the app's packages one by one."))
         elif covering["kind"] == "upstream-uncovered":
             return deny("PACKAGE_GUARD_BASELINE_REQUIRED", (
                 f"apps/{label} is not covered by an approved baseline: "
@@ -5371,7 +7804,10 @@ def _bench_scope_check(scope, parsed, event, root, cwd, command, yarn_targets=No
                 return deny("PACKAGE_GUARD_UNSUPPORTED", (
                     f"apps/{label} is a custom app and declares dependencies Package Guard cannot "
                     "review: " + "; ".join(str(r) for r in covering["refused"][:5]) + "."))
-            extras += _bench_requests(covering["unreviewed"], command, app)
+            extras += _bench_requests(covering["unreviewed"], command, app, scope.rerun)
+            if declared is not None:
+                declared.extend((ecosystem, name) for ecosystem, name, _version, _where
+                                in baseline.declared_dependencies(app, names)[0])
     docs = bench_gate.baseline_docs(coverings)
     absent = bench_gate.absent_excluded_names(docs, names)
     if absent and not runner:
@@ -5380,7 +7816,7 @@ def _bench_scope_check(scope, parsed, event, root, cwd, command, yarn_targets=No
                     + ". An app comes from `bench get-app`, which is the user's command, never from PyPI, so nothing "
                     "here may install the name. Tell the user.")
     if _installs_app(scope):
-        text = _developer_mode_denial(scope, bench, coverings, involved)
+        text = _developer_mode_denial(scope, bench, coverings, involved, root)
         if text:
             return deny("PACKAGE_GUARD_UNSUPPORTED", text)
     unbuilt = bench_gate.unapproved_builds(docs)
@@ -5388,6 +7824,17 @@ def _bench_scope_check(scope, parsed, event, root, cwd, command, yarn_targets=No
         return deny("PACKAGE_GUARD_BASELINE_REQUIRED", "a baseline lists packages that build from source at install and "
                     "its approval did not allow them: "
                     + ", ".join(f"{name} ({bid})" for bid, name in unbuilt[:5]) + ". Tell the user.")
+    unlisted = [] if runner else bench_gate.unlisted_git_builds(docs, env)
+    if unlisted:
+        by_id = {entry["baseline"]: Path(entry["app"]).name for entry in covered}
+        doc, item = unlisted[0]
+        label = by_id.get(doc["id"], doc["app"]["dir_name"])
+        return deny("PACKAGE_GUARD_BASELINE_REQUIRED", (
+            f"apps/{label}'s approved baseline {doc['id']} was planned before a git source counted as a build: "
+            f"{item['name']} ({item['owner']}/{item['repo']}@{item['commit'][:12]}) has to be built at install (a git "
+            f"URL has no wheel), and that approval does not list it, so the install would fail. Plan the app again: "
+            f"`{_bench_plan_command(root, label)}`. Owner trust approves a release of a Frappe app by itself; anything "
+            "else is a proposal a person approves, with its build list. Then run this command again."))
     if not runner:
         for doc in docs:
             why = bench_gate.requires_python_problem(doc["python"]["requires_python"], env)
@@ -5408,7 +7855,9 @@ def _bench_scope_check(scope, parsed, event, root, cwd, command, yarn_targets=No
     except bench_config.BenchConfigError as exc:
         return deny("PACKAGE_GUARD_BASELINE_REQUIRED" if getattr(exc, "baseline", False)
                     else "PACKAGE_GUARD_BENCH_CONFIG", f"{exc}. Tell the user.")
-    if problems:
+    # A custom app's packages that still need a review come first: the review installs nothing, and one
+    # `apply` after it writes the app and the releases approved for it, where one before it is asked again.
+    if problems and not any(_unapproved(root, request) for request in extras):
         return deny("PACKAGE_GUARD_BENCH_CONFIG", (
             "Package Guard's installer files for this bench are missing, differ from what the "
             "approved baselines call for, or something overrides them:\n"
@@ -5440,7 +7889,9 @@ def _bench_scope_check(scope, parsed, event, root, cwd, command, yarn_targets=No
             if route:
                 return route, [], []
             if requests:
-                extras += requests
+                # Retried as this bench command: once they are approved it names the Classic
+                # route, from the app's own folder; a `yarn add` here would run in the bench root.
+                extras += [dataclasses.replace(r, rerun=scope.rerun or command) for r in requests]
                 continue
             denial, _pin, _note = _pm_project_problem(pg_parser.ManifestScope("yarn"), directory)
             if denial:
@@ -5451,7 +7902,9 @@ def _bench_scope_check(scope, parsed, event, root, cwd, command, yarn_targets=No
             custom = any(_within(directory, a) and coverings[Path(a)]["kind"] == "custom" for a in involved)
             if custom and yarn_targets is not None and (
                     (Path(directory) / "yarn.lock").is_file() or _declares_dependencies(directory, "yarn")):
-                yarn_targets.append((pg_parser.ManifestScope("yarn", verb=_BENCH_YARN), directory))
+                # Its reviews retry this bench command, which runs yarn in that folder itself.
+                yarn_targets.append((pg_parser.ManifestScope("yarn", verb=_BENCH_YARN,
+                                                             rerun=scope.rerun or command), directory))
             else:
                 problems = sources.npm_config_problems(directory) + sources.yarn_npmrc_problems(directory)
                 if problems:
@@ -5690,9 +8143,10 @@ def _bench_executables(parsed, cwd) -> list:
     return [p for p in parsed.executables if bench_config.env_bin_bench(p, cwd) is not None]
 
 
-def _bench_gate(parsed, event, root, command):
+def _bench_gate(parsed, event, root, command, declared=None):
     """(denial or None, extra requests, yarn targets) for the `bench` scopes of a parse, and for an
-    install into a bench's env."""
+    install into a bench's env. `declared` (a list, filled in) receives the (ecosystem, name) pairs
+    the custom apps a bench install verb installs declare (`_bench_scope_check`)."""
     cwd = event.get("cwd") or root
     scopes = list(parsed.bench)
     if parsed.bench_pythons or _bench_executables(parsed, cwd):
@@ -5702,7 +8156,8 @@ def _bench_gate(parsed, event, root, command):
         return denial, [], [], []
     extras, covered, bench, yarn_targets, notes = [], [], None, [], []
     for scope in scopes:
-        denial, more, found = _bench_scope_check(scope, parsed, event, root, cwd, command, yarn_targets, notes)
+        denial, more, found = _bench_scope_check(scope, parsed, event, root, cwd, command, yarn_targets, notes,
+                                                 declared)
         if denial:
             return denial, [], [], []
         extras += more
@@ -5732,6 +8187,29 @@ def _note_guard_yarnrc(root, cwd) -> None:
             pm_config.GUARD_YARNRC_DIRS.add(os.path.realpath(path.parent))
 
 
+def _local_bun_template(parsed, cwd) -> str | None:
+    """`bun create <name>` looks for a local template before it asks the registry:
+    $BUN_CREATE_DIR/<name>, ~/.bun-create/<name>, <cwd>/.bun-create/<name>. A local
+    one is copied and its package.json dependencies installed, so it has no registry
+    identity and an approval of create-<name> says nothing about it."""
+    for request in parsed.requests:
+        if not request.template:
+            continue
+        typed = request.template
+        sep = typed.find("@", 1)
+        names = {typed, typed[:sep] if sep != -1 else typed}
+        bases = [os.path.join(str(cwd), ".bun-create"),
+                 os.path.join(os.path.expanduser("~"), ".bun-create")]
+        if os.environ.get("BUN_CREATE_DIR"):
+            bases.append(os.environ["BUN_CREATE_DIR"])
+        for base in bases:
+            for name in names:
+                if os.path.lexists(os.path.join(base, name)):
+                    return (f"'bun create {typed}' matches a local Bun template in {base}; "
+                            "a local Bun template has no registry identity")
+    return None
+
+
 def _acquisition(event: dict, root, command: str, early, advanced) -> dict | None:
     """The package gate: what the mode turns down."""
     parsed = early if early is not None else pg_parser.parse_command(command)
@@ -5742,8 +8220,10 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
             if denial:
                 return denial
         if parsed.runs:
-            return _run_denial(parsed, event, root)
-        return None
+            denial = _run_denial(parsed, event, root)
+            if denial:
+                return denial
+        return _script_calls_denial(parsed, event, root) if parsed.script_calls else None
 
     # Something unreviewed is already installed. Deny package operations until
     # it is resolved -- and NOTHING else. `npm uninstall`, `uv remove`,
@@ -5769,6 +8249,9 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
     not_yet = _pm_not_yet_readable(parsed)
     if not_yet:
         return _decision("deny", not_yet)
+    local = _local_bun_template(parsed, event.get("cwd") or root)
+    if local:
+        return _decision("deny", f"PACKAGE_GUARD_UNSUPPORTED: {local}")
     if parsed.resolve_only:
         # A lock-writing pnpm, Bun or Yarn command beside an acquiring one.
         denial = _resolve_only_denial(parsed, event, root)
@@ -5776,6 +8259,10 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
             return denial
     if parsed.runs:
         denial = _run_denial(parsed, event, root)
+        if denial:
+            return denial
+    if parsed.script_calls:
+        denial = _script_calls_denial(parsed, event, root)
         if denial:
             return denial
     inside = [e for e in parsed.environments if _inside_guard_dir(root, e)]
@@ -5788,14 +8275,15 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
             "project's .claude/, which holds Package Guard's own files. Use a directory "
             "outside .claude/, written as a literal absolute path.")
     cwd = event.get("cwd") or root
-    bench_targets, bench_notes = [], []
+    bench_targets, bench_notes, bench_declared = [], [], []
     # An install into a bench env is one only for the bench the shell is in.
     denial = _bench_env_problem(parsed, cwd)
     if denial:
         return denial
     if pg_parser.FRAPPE_ENABLED and (parsed.bench or parsed.bench_pythons
                                      or _bench_executables(parsed, cwd)):
-        denial, extra, bench_targets, bench_notes = _bench_gate(parsed, event, root, command)
+        denial, extra, bench_targets, bench_notes = _bench_gate(parsed, event, root, command,
+                                                                bench_declared)
         if denial:
             return denial
         if extra:
@@ -5956,7 +8444,7 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
                 root, session_id, identity, any_version=not request.exact_version
             )
             if existing is not None:
-                file(existing)
+                file(_retried_as(existing, request))
                 continue
             named.append(request)
         # Named packages share the batch and budget with manifest
@@ -5989,7 +8477,7 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
         for scope, directory in [t for t in targets if (t[0].kind, os.path.realpath(t[1])) not in vouched]:
             if (scope.kind == "uv-project" and not scope.locked and not scope.relocks
                     and (Path(directory) / "uv.lock").is_file()):
-                return _decision("deny", _UV_UNLOCKED)
+                return _decision("deny", _uv_unlocked(scope))
             try:
                 resolved, unresolved, where = _read_manifest(scope, directory)
             except (pg_manifest.ManifestError, lock_errors.LockReadError) as exc:
@@ -6022,6 +8510,15 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
             # Local checks first (no network), so only genuinely new packages
             # cost a round trip.
             todo = []
+            # A pnpm, Bun or Yarn dependency retries with the manager that runs here: the
+            # install itself when the command named no package, otherwise an add. A Python
+            # manifest's install that named no package (`uv sync --locked`, `pip install -r
+            # requirements.txt`) is retried as written too.
+            retry_manager = ""
+            if scope.kind in pg_parser.PM_KINDS:
+                retry_manager = ("yarn classic" if scope.kind == "yarn" and
+                                 pm_config.yarn_flavour(directory).kind == pm_config.CLASSIC
+                                 else scope.kind)
             for name, version, source in resolved:
                 covered.add((ecosystem, name))
                 identity = {
@@ -6043,13 +8540,20 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
                         "review_id": store.declined_review_id(root, identity) or "(declined earlier)",
                     })
                     continue
-                existing = store.find_open_review(root, session_id, identity)
-                if existing is not None:
-                    file(existing)
-                    continue
                 request = pg_manifest.as_request(name, version, command, ecosystem)
                 if source == "packageManager":
                     request = dataclasses.replace(request, operation="manager-pin")
+                elif scope.kind == "npm" and scope.ignore_scripts:
+                    # The retry keeps scripts off, as this command did; with scripts on it
+                    # is refused for an unreviewed install script (`_lifecycle_check`).
+                    request = dataclasses.replace(request, ignore_scripts=True)
+                elif retry_manager or scope.rerun:
+                    request = dataclasses.replace(request, retry_manager=retry_manager,
+                                                  rerun=scope.rerun)
+                existing = store.find_open_review(root, session_id, identity)
+                if existing is not None:
+                    file(_retried_as(existing, request))
+                    continue
                 todo.append(request)
             for report in review(todo, uv_project=scope.kind == "uv-project"):
                 file(report)
@@ -6107,14 +8611,11 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
     if advisories:
         context.append("Package Guard allowed this install, with known advisories: "
                        + " | ".join(advisories) + ". Tell the user about them.")
+    scopes = advanced.scopes if advanced else None
     unspent = _unspent_approvals(root, advanced.installed if advanced else None,
-                                 parsed, session_id, covered)
+                                 parsed, session_id, set(covered) | set(bench_declared), scopes)
     if unspent:
-        context.append(
-            "Approved in this session and not installed: " + ", ".join(unspent)
-            + ". Run the pinned install for those, or tell the user you did not — "
-            "do not report a package as installed on the strength of its approval."
-        )
+        context.append(_unspent_note(root, unspent, scopes))
     decision = _decision("allow", reason + (" " + " ".join(context) if context else ""))
     if context:
         decision["hookSpecificOutput"]["additionalContext"] = " ".join(context)
@@ -6151,6 +8652,13 @@ def _arm_watchdog():
         signal.alarm(_WATCHDOG_SECONDS)
 
 
+def _disarm_watchdog():
+    """Called just before the decision is written: a watchdog that fired after it would
+    write a second reply, and Claude Code cannot read two JSON objects."""
+    if hasattr(signal, "SIGALRM"):
+        signal.alarm(0)
+
+
 # A project that still has the file install runs both guards once the plugin
 # arrives (org sync puts it in every project), and each refuses the other's
 # approve command, so no approval can complete. The plugin never stands down for
@@ -6180,9 +8688,9 @@ def _way_out() -> str:
     """The guard still fails closed; this names the supported way past a
     broken one."""
     try:
-        command = store.human_command(store.project_root(__file__), "mode", 'warn --reason "<why>"')
+        command = store.human_command(store.project_root(__file__), "warn", "")
     except Exception:  # noqa: BLE001 - the message must print whatever broke
-        command = 'sh .claude/hooks/package_guard/pg mode warn --reason "<why>"'
+        command = "sh .claude/hooks/package_guard/pg warn"
     return ("If this keeps happening, the user can run, in their own terminal, from the "
             f"project folder:\n  {command}\nand report the bug.")
 
@@ -6204,13 +8712,17 @@ def main() -> int:
               f"{_way_out()}", file=sys.stderr)
         return 2
     if decision is not None:
+        _disarm_watchdog()
         json.dump(decision, sys.stdout)
     return 0
 
 
 def _exit_now(code: int) -> None:
     """Exit without joining abandoned worker threads, so the process ends inside the
-    harness ceiling."""
+    harness ceiling. The decision is written: the watchdog is disarmed first, so it cannot
+    add a second one."""
+    if hasattr(signal, "SIGALRM"):
+        signal.alarm(0)
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(code)

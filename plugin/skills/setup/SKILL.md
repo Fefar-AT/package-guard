@@ -52,9 +52,11 @@ directory Claude Code was started in. Write it out in full before showing a comm
    ! sh "${CLAUDE_PLUGIN_ROOT}/scripts/pg-run" "${CLAUDE_PLUGIN_ROOT}/install.py" 1 --plugin "<project>"
    ```
 
-3. When they paste its output back, tell them to commit the files it lists so
-   teammates share the approvals, and, if it removed an old install, to
-   restart Claude Code so the old hooks unload.
+3. When they paste its output back, tell them to run the `git add` and
+   `git commit` it printed, as printed. They commit exactly what setup changed,
+   and after a migration that includes the removed old install: a teammate who
+   pulls only part of it keeps the old hooks beside the plugin. If it removed an
+   old install, they also restart Claude Code so the old hooks unload.
 
 If it says no runner was found, the user needs uv once and then a restart; the
 SessionStart message already says how. Do not run the installer from the Bash
