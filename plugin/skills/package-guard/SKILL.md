@@ -186,7 +186,9 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
    or another manager. The hook allows exact vetted versions without further
    prompts. The pinned retry is
    the **next package command you run** — not something to come back to after
-   the next question, and not something a vetter wait excuses. An approval you
+   the next question, and not something a vetter wait excuses. On a `test`
+   bench a retry into the bench's env is the user's to run, not yours (see the
+   bench part of step 6). An approval you
    did not spend leaves the package uninstalled: never report a package as
    installed on the strength of its approval, and if you end the turn without
    installing something you approved, say so. The hook will tell you, on the
@@ -254,10 +256,28 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
      as the denial words it; the user answers its prompt. You never run
      `baseline approve`, `baseline trust on` or `git-owners add`; do not retry or
      reword them.
+   - **`baseline plan` and bench installs take minutes** (a first plan for a new
+     Frappe release, about four). Never start one with `run_in_background`, and
+     set the Bash tool's `timeout` to `600000`, so it finishes in one call. If
+     Claude Code moves it to the background, wait for its result and do not
+     start it a second time. Run the same `baseline plan` again once, and only
+     when Claude Code stopped it or its message says to run it again (its time
+     limit, a registry or OSV that did not answer): it wrote nothing. If it
+     stops again, tell the user what stopped it and do not start it a third
+     time. Any other refusal is not repeated: do what its message says. One
+     exception, until the guard is fixed: a plan that says the apps `resolve
+     alone, but not in one Python environment` because of `the requested Python
+     version` was compiled for a Python older than the bench's. Read the bench's
+     Python from the `version` or `version_info` line of `env/pyvenv.cfg` (the
+     file the guard reads) and run the same plan once more with
+     `--python-version <major>.<minor>` added (`--python-version 3.11`): that
+     Python and no other, since a higher one can leave out pins the bench still
+     needs.
    - Your own app's packages are reviewed one by one, like any project. bench
-     has no add command: to add one, declare it in that app's own
-     `pyproject.toml` `dependencies` (this is the gated path, not a hand edit
-     around it), then run `bench setup requirements`: the denial reviews each new
+     has no add command. On a `dev` bench, to add one, declare it in that app's
+     own `pyproject.toml` `dependencies` (this is the gated path, not a hand edit
+     around it), then run `bench setup requirements` (on `test`, see the next
+     point instead): the denial reviews each new
      package, and its `retry` line is that same `bench setup requirements`, not a
      `pip install`. After the approval run it again; if it is refused with
      `PACKAGE_GUARD_BENCH_CONFIG`, run the `bench-config apply` it names (it pins
@@ -268,16 +288,39 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
      app of the bench (`frappe`, `erpnext`) is local code and is refused
      whatever the index offers; never edit the file to get past it, tell the
      user.
+   - **On a `test` bench** (the default; `cli.py env` shows which) every `bench`
+     command you run is refused (`PACKAGE_GUARD_BENCH_HUMAN_ONLY`), and the guard
+     does not see what the user runs themselves. So get a package of the user's
+     own app reviewed and approved first, through an install the guard checks:
+     from the bench root, run `env/bin/pip install <name>` (or `uv pip install
+     <name> --python env/bin/python`) and follow steps 2 to 4; `baseline plan`
+     and `bench-config apply` run on `test` as the denials name them. Do not
+     declare it in `pyproject.toml` before the approval: a colleague's own
+     `bench setup requirements` would install it with no review. Then stop:
+     other developers share this env, so do not run the `retry` line yourself,
+     also when the hook later names the approval as unspent. Give it to the
+     user to run, declare that release (`<name>==<version>`) in the app's
+     `pyproject.toml` `dependencies`, and tell them in one line that the guard
+     does not check a command they run themselves; it reports afterwards a
+     package on disk that nobody approved. When the guard blocks over such a
+     package in the bench's env (`PACKAGE_GUARD_UNREVIEWED_ON_DISK`), open its
+     review or tell the user; do not uninstall it from the shared env, even
+     though the block offers that.
    - `bench init`, `get-app`, `switch-to-branch`, `setup env`, `migrate-env`, a
      plain `update`, and the system installers (`bench install`,
      `setup production`, `setup role`) stay the user's: tell them, do not look
      for another way. Other bench commands (`start`, `migrate`, site commands)
-     run as usual.
+     run as usual on a `dev` bench.
    - An install into a bench's own Python env is gated like any pip install of
-     an exact version: `<bench>/env/bin/pip install name==version`,
-     `<bench>/env/bin/python -m pip install ...`,
+     an exact version, from the bench root or from `apps/<app>`, and once that
+     version is approved these run with no prompt (on `test` the user runs
+     them, as above):
+     `<bench>/env/bin/pip install name==version`,
      `uv pip install ... --python <bench>/env/bin/python` and
-     `bench pip install name==version`, from the bench root or from `apps/<app>`.
+     `bench pip install name==version` (a `bench` command: not on `test`).
+     `<bench>/env/bin/python -m pip install ...` is gated too, but gets no
+     automatic allow after approval yet, and its `retry` line keeps that form:
+     start with `env/bin/pip` instead.
 
    **pnpm, Bun and Yarn Berry are gated like npm**, next.
 
@@ -424,7 +467,10 @@ destructive ones (`drop-site`, `uninstall-app`, `install-app`, `trim-database`,
 `remove-from-installed-apps`, `bench drop`, `bench remove-app` / `rm`,
 `new-site --force`), which are the user's everywhere. Each refusal is
 `PACKAGE_GUARD_BENCH_HUMAN_ONLY`: give the user the exact command from it to run
-themselves, and do not try another route (another wrapper, `python -m
+themselves, but on a `test` bench do not hand over `bench setup requirements`
+while a package you declared in the user's app is not approved: get it approved
+first (the bench part of step 6), or tell the user it is not. Do not try another
+route (another wrapper, `python -m
 frappe.utils.bench_helper`, the database or the processes directly). On a `test`
 bench, read what you need from the files under `sites/` instead. You may run
 `cli.py env` and `cli.py env test`; `env dev` is the user's, in their own terminal,

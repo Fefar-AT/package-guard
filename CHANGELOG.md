@@ -1,5 +1,78 @@
 # Release notes
 
+## v1.12.7
+
+This release changes none of the guard's checks. The pages you read are new,
+some of what they said is corrected, and Claude is told to wait for long bench
+commands.
+
+**On a Frappe bench.** Claude is now told to give the first plan of a new Frappe
+release, and bench installs, up to ten minutes in one command, and to wait if
+Claude Code moves one to the background.
+
+**New pages.**
+
+- [FRAPPE.md](FRAPPE.md), for a developer on a Frappe bench: what you need first,
+  which install to use, the steps once per bench, `dev` and `test` benches, what
+  you are asked and when, adding a package to your own app, a new app, and what
+  stays yours.
+- [BLOCKED.md](BLOCKED.md), for when Claude was stopped: what each of the guard's
+  messages means and what is left for you to do, when `uv` is missing, why a
+  prompt may not appear, and how to tell the maintainer about a refusal.
+- The [README](README.md) is now a short front page.
+
+**Corrected.**
+
+- The README asked for Claude Code v2.1.292 or newer. The plugin installs from
+  that version, but use v2.1.295 or newer: an older one lets a command through
+  when the guard's own check cannot run.
+- On a bench, the plugin is recommended, one install per bench, and Claude is
+  started at the bench root. Live Claude sessions ran with the plugin on a real
+  bench, in `test` and in `dev` (the first two with a candidate of this release,
+  the others with its plugin files), and the guard's decisions were checked
+  command by command for both installs. [What ran](DETAILS.md#versions-with-this-release).
+- On a `test` bench (the default), Claude runs no bench command and hands it to
+  you, and the guard does not check a command you run yourself: what it installs
+  unapproved is reported afterwards, not stopped. The one-prompt update needs a
+  `dev` bench. For a package of your own app, Claude opens its review, you
+  approve, and Claude hands you the install command, since other developers
+  share the bench's env; only the approved version is written into the app.
+- `bench-config apply --new-app` asks nothing when you run it in your own
+  terminal. It refuses a name that is a project on PyPI.
+- A guard installed from files is active only for a Claude session started in
+  the folder where it was installed. A session started in a subfolder, or in
+  `apps/<app>` of a bench, has no guard at all, and nothing warns you. Start
+  Claude in the project folder; on a bench, at the bench root.
+- On a bench, after you approve a package, `env/bin/python -m pip install …` is
+  not passed on your approval yet: Claude Code's own permission rules decide.
+  `env/bin/pip install`, `uv pip install … --python env/bin/python` and, on a
+  `dev` bench, `bench pip install` are.
+- What an approved package pulls in is checked for known malware only where a
+  lockfile lists it. `pip`, `uv pip` and `bench pip` leave no lockfile, so there
+  it is not checked. [Limits](DETAILS.md#limits) now says exactly when.
+
+**Newly written down** in [Limits](DETAILS.md#limits): some unusual shell
+spellings of a command name are not recognised by the guard, `bun build` is
+refused (use `bun run build`), and a line of several hundred `cd` commands runs
+out of time and, with the guard on, is refused.
+
+**Known problem.** With Frappe at v15.128.0, the first plan of ERPNext can stop on
+the Python version. Claude is told to plan it once more with the bench's own
+Python version: [what you see](BLOCKED.md#a-plan-stops-on-the-python-version).
+
+**Seen in the live sessions, not fixed in this release.**
+
+- Asked to create an app while `developer_mode` was already off, Claude ran
+  `bench new-app` without first running `bench-config apply --new-app`, and the
+  app was left half made. [How to finish it](DETAILS.md#new-app-stopped-halfway);
+  do not edit `uv.toml` yourself.
+- Given a misspelled package name, Claude asked to approve the well-known name
+  in its place without saying it had changed it. The approval prompt shows the
+  exact names: read them before you answer.
+- With the plugin, a session started inside an app's folder leaves an untracked
+  `.claude/` folder (two small files of the guard's own) in that app's
+  repository. It can be deleted. Start Claude at the bench root.
+
 ## v1.12.6 (27 November 2026)
 
 The first release since v1.12.2. v1.12.3, v1.12.4 and v1.12.5 were never
@@ -298,7 +371,7 @@ your machine, and an older approval may not list them.
 - **You can turn it off.** `pg baseline trust off` makes you approve every
   Frappe release yourself, and `pg baseline trust` shows the setting. It is
   saved in the project, so it applies to your whole team.
-- Details: [Frappe's own packages are trusted](README.md#frappes-own-packages-are-trusted)
+- Details: [Frappe's own packages](FRAPPE.md#what-you-are-asked-and-when)
   and [Frappe / ERPNext](DETAILS.md#frappe--erpnext).
 
 ## v1.12.3 (part of v1.12.6)

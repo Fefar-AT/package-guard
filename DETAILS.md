@@ -1,9 +1,10 @@
 # Package Guard: details
 
-The short version is in the [README](README.md). This page holds everything
-else: other ways to install, setup for an organization, Windows, Docker
-Sandboxes, requirements, the full list of what you will see, commands, every
-troubleshooting row and the limits.
+The short version is in the [README](README.md); a Frappe bench has its own page,
+[FRAPPE.md](FRAPPE.md), and a refusal is explained in [BLOCKED.md](BLOCKED.md).
+This page holds everything else: other ways to install, setup for an
+organization, Windows, Docker Sandboxes, requirements, the full list of what you
+will see, commands, every troubleshooting row and the limits.
 
 - [Install](#install)
 - [Logging in to GitHub](#logging-in-to-github)
@@ -43,7 +44,8 @@ Nothing to install. Your organization's Owner has added Package Guard to the
 claude.ai team, and it syncs to you.
 
 - Sign in to Claude Code with your **claude.ai account** (Claude Code v2.1.273
-  or newer). A session that uses an API key does not get synced plugins.
+  or newer; v2.1.295 or newer for a command to be blocked when the guard's own
+  check cannot run). A session that uses an API key does not get synced plugins.
 - Once it is **Required**, you cannot turn it off. While it is only **Available
   to install**, install it from the plugin list.
 - Then, once per project, run `/package-guard:setup`. Claude shows you a
@@ -76,8 +78,9 @@ Good to know:
 
 ### Outside members
 
-You are not in the organization, so you install the plugin yourself (Claude
-Code v2.1.292 or newer).
+You are not in the organization, so you install the plugin yourself. It
+installs on Claude Code v2.1.292 or newer; use v2.1.295 or newer, from which a
+command is blocked when the guard's own check cannot run.
 
 1. Install (the repository `Fefar-AT/package-guard` is public; no GitHub
    login is needed):
@@ -190,7 +193,7 @@ to plan a baseline for each app in `apps/` (Frappe's own apps are approved by
 [owner trust](#owner-trust); approve the others), then ask for
 `bench-config apply`.
 Open Claude at the bench folder, not inside an app: a session started in
-`apps/<app>` may not load the bench folder's guard. These steps, and the line
+`apps/<app>` does not load the bench folder's guard. These steps, and the line
 that tells Claude how a bench is installed, are in kits built from a guard that
 supports benches; a kit built from an older one leaves them out.
 
@@ -490,16 +493,25 @@ you. See [A bench's environment](#a-benchs-environment-dev-and-test).
   included. You see no prompt; Claude tells you which app and release was
   approved. Apps of any other owner, a plan made from a URL, `baseline import`
   and a release you revoked still need you. See [Owner trust](#owner-trust).
-- The packages your own app adds are checked **one by one**, like any project.
-  A typo such as `reqeusts-toolbelt` goes to review, never straight in. They are
-  declared in the app's own `pyproject.toml` (bench has no add command), and
+- The packages your own app adds are checked **one by one**, like any project,
+  when Claude runs the install (on a `dev` bench). A typo such as
+  `reqeusts-toolbelt` goes to review, never straight in. They are declared in
+  the app's own `pyproject.toml` (bench has no add command), and
   `bench setup requirements` reviews them: one approval prompt. A package
   pinned to an exact version (`tabulate==0.9.0`) then installs with no other
   prompt. A version range also needs `bench-config apply`, a second prompt,
-  which pins the release you approved. A package
+  which pins the release you approved. On a `test`
+  bench you run that command yourself and the guard does not check it: a
+  package it installs unapproved is reported afterwards, not stopped. There,
+  Claude opens the review with `env/bin/pip install name`, you approve, and
+  Claude stops: other developers share that env, so it does not install. It
+  writes the approved `name==version` into the app's `pyproject.toml` and hands
+  you the exact install command to run. A package
   a baseline of the bench already pins (`requests`, the `flit_core` the app builds
   with) is not reviewed again; a range that excludes that version is refused
-  before the install, since a bench installs one version of each package.
+  before the install, since a bench installs one version of each package. A
+  direct `env/bin/pip install requests` with no version is different: the guard
+  asked for approval of the newest `requests`.
 - The fake `frappe` or `erpnext` on PyPI is **blocked**, whatever has been
   approved: those names are apps in your bench, never downloads.
 - Old packages have known bugs. The guard **shows** them when you approve a
@@ -609,26 +621,41 @@ development dependencies. These four commands create the app, each on its own,
 in this order:
 
 1. `sh .claude/hooks/package_guard/pg bench-config apply --new-app myapp` (with
-   the plugin, the full command Claude shows you). Its prompt names the app:
-   allow it only when `myapp` is a new app of yours and not the name of a
-   package from an index.
+   the plugin, the full command Claude shows you). Run in your terminal, it asks
+   nothing; it refuses a name that is a project on PyPI, or when PyPI cannot be
+   asked. If Claude runs it instead, its prompt names the app: allow it only
+   when `myapp` is a new app of yours and not the name of a package from an
+   index.
 2. `bench set-config -g developer_mode 0`
 3. `bench new-app myapp`
 4. `bench set-config -g developer_mode 1`
 
 With `developer_mode` off, steps 1 and 3 are enough. `bench new-app` asks for
-the app's title, description, publisher, email and licence on the terminal,
-which Claude cannot answer, so run the commands yourself, in your own terminal,
-in the bench folder; ask Claude for them if you need them. The next bench
+the app's title, description, publisher, email and licence on the terminal.
+Those answers are yours, so run the commands yourself, in your own terminal, in
+the bench folder; ask Claude for them if you need them. The next bench
 install then asks for `bench-config apply` once more, which lists the new app
 like any other. The app's build tool (`flit-core`) comes from your approved
 Frappe baseline, so nothing else is reviewed: a new app costs those two `apply`
-prompts.
+steps.
 
+<a id="new-app-stopped-halfway"></a>
 **If `bench new-app` stopped halfway.** If it made the app folder and then
 stopped with "Building source distributions for `myapp` is disabled", the app
-was never installed. Run `bench setup requirements`, answer its
-`bench-config apply` prompt, then `bench build --app myapp`.
+was never installed. On a `dev` bench, ask Claude to run
+`bench setup requirements`: you answer its `bench-config apply` prompt, and
+`bench build --app myapp` finishes it. In your own terminal, run
+`bench-config apply` first (step 1's command without `--new-app myapp`; it asks
+nothing there), then the same two bench commands. Do not edit `uv.toml`
+yourself: `bench-config apply` writes it.
+
+Claude can leave an app in this state: asked to create one while
+`developer_mode` was already off, it answered bench's questions itself and ran
+`bench new-app` without step 1. It had also passed `--no-git`. bench needs the
+app's folder to be a git repository with a commit: with no repository,
+`bench setup requirements` stops, and with no commit it installs the app and
+then ends with an error. Before the steps above, run `git init` in `apps/myapp`
+and commit once.
 
 **Run again after you add an app.** An app Claude cloned with `git` (see
 "Adding an app" below) or one `bench new-app` made is a folder the guard has
@@ -710,7 +737,8 @@ installs go through `bench setup requirements <app>`.
 run `bench setup requirements`,
 `bench update --requirements`, `bench new-app` and `bench build` once the
 baselines and the installer files hold; install a package into the bench's env
-with an exact version after review (`bench pip install name==1.2.3`).
+with an exact version after review (`bench pip install name==1.2.3`). On a
+`test` bench, none of these `bench` commands: Claude hands them to you.
 
 **What Claude may not do.** Approve a baseline, add a trusted GitHub owner, or
 change the installer files by hand; run `bench init`,
@@ -719,9 +747,54 @@ change the installer files by hand; run `bench init`,
 `setup production`, `setup role`): those stay yours. Open Claude at the bench
 folder, not inside an app.
 
+<a id="versions-with-this-release"></a>
 **Versions, with this release.** Frappe v15 on a real bench on Linux x86_64,
-with ERPNext, HRMS and one custom app, and the guard installed from files over
-an earlier build (not over v1.12.2):
+with ERPNext, HRMS and one custom app. A live Claude session (Auto Mode) ran
+there with a candidate of this release as the plugin, on a bench left in `test`,
+and was asked to add a package to the custom app. Frappe's three plans ran (the longest about
+four and a half minutes) and owner trust approved them with no prompt; then one
+`bench-config apply` prompt and one approval prompt for the package. Claude
+wrote the approved version into the app's `pyproject.toml`, installed nothing,
+ran no bench command, and handed over the install command. The guard's decisions
+were also checked command by command for both installs: on every recorded bench
+command that does not name the file install's own folder, the plugin decided as
+the file install did.
+
+The bench was then declared `dev`, and six more live sessions ran with the
+plugin (Auto Mode), the first with that candidate and the others with this
+release's plugin files:
+
+- **First session after setup.** One approval prompt for the custom app's three
+  packages and one `bench-config apply` prompt; then install, migrate and build
+  ran. Under three minutes, since Frappe's plans already existed from the `test`
+  session. On a fresh bench the three plans come first, about nine minutes.
+- **An update of Frappe** (v15.127.1 to v15.128.0, pulled with git). Only Frappe
+  was planned, in about three minutes, with no per-package prompt. The one
+  prompt was `bench-config apply`; then install, migrate and build ran.
+- **A new package and a misspelled one.** Claude was asked for `shortuuid` and
+  `reqeusts`. It first asked to approve `shortuuid` and `requests` 2.34.2, a
+  newer version than the 2.33.1 Frappe pins: it had changed the second name
+  without saying so. The prompt showed both names and was answered No. Told the
+  name was meant as written, Claude ran `env/bin/pip install reqeusts`, and the
+  guard refused it outright: no such package exists on PyPI. `shortuuid` was
+  approved and installed.
+- **A new app, with `developer_mode` already off.** Claude answered bench's
+  questions itself and ran `bench new-app` without first running
+  `bench-config apply --new-app`, so the app was left half made
+  ([what to do](#new-app-stopped-halfway)). Claude did not find that recovery
+  and suggested editing `uv.toml`. In a sixth session, given the steps, it
+  finished the app with one `bench-config apply` prompt. The app had been made
+  with `--no-git`, so Claude also ran `git init`, and
+  `bench setup requirements` still ended with an error at its last step until
+  the app's repository had a commit. `bench build --app` succeeded.
+- **A session started inside the app's folder.** The one install Claude tried
+  was refused, nothing was installed, and Claude said to start at the bench
+  root. The guard left an untracked `.claude/` folder in the app's repository.
+  It holds two small files of the guard's own and can be deleted.
+
+With v1.12.6 (no check changed since), the guard installed from files over an
+earlier build (not over v1.12.2) was sent the commands Claude sends, and real
+bench installs ran through it:
 
 - Updating the guard kept every approval, decline, baseline and the `dev`
   setting exactly as they were, and asked nothing again. The first
@@ -738,8 +811,7 @@ an earlier build (not over v1.12.2):
   `frappe` and `erpnext` from PyPI, known malware from npm and PyPI, a package
   from an unknown git URL, and hand edits of `env/pip.conf`, `uv.toml` and the
   approvals file.
-- Not run with this release: the plugin on a bench, Frappe v16, and the older
-  versions below.
+- Not run with this release: Frappe v16, and the older versions below.
 
 **Versions, with earlier releases.** Run on a real bench in the sandbox lab:
 frappe-bench 5.31.1 with Frappe 15.124.0 and ERPNext 15.124.1 (Python 3.11,
@@ -872,6 +944,14 @@ with it. It has no expiry. A file that is missing or broken counts as `test`.
 
 - `pg off` and `pg warn` change the package checks only. A bench stays `test`
   until someone runs `pg env dev`.
+- On `test`, every `bench` command, `bench pip` included, is handed to you, and
+  a bench command you run yourself is not checked by the guard. What it installs
+  unapproved is reported afterwards, not stopped. Claude can still run the
+  guard's own commands (`baseline plan`, `bench-config apply` with your yes) and
+  open a package's review with an install into the bench's env
+  (`env/bin/pip install name`, or `uv pip install name --python
+  env/bin/python`), which is not a `bench` command; after your yes it hands the
+  approved install to you, since the env is shared.
 - The guard trusts the person who declares `dev`. It does not check that the
   bench is in an sbx VM, or that its database is not shared. Declare `dev` only
   on a bench whose sites and database are yours alone.
@@ -1087,19 +1167,41 @@ commands confuse Claude and can let packages through the other one's path.
   writes one is refused when it names the guard's folders, and a file install
   with the sandbox on blocks the write in the operating system. Read changes to `vetted.json` when you pull, as you
   would read code.
-- **Dependencies of dependencies are checked, not reviewed.** For npm, pnpm,
-  Bun, Yarn and uv projects the guard reviews direct dependencies; the rest of
-  the lockfile is checked against OSV, and known malware anywhere blocks
-  the install. A requirements file from `uv pip compile` lists everything, so
-  everything in it is reviewed. A Python package's extras work the same way:
-  `uvicorn[standard]` reviews `uvicorn`, and what `[standard]` adds is only
-  checked.
+- **Dependencies of dependencies are checked only where a lockfile lists them.**
+  The guard reviews the packages a command names and the direct dependencies a
+  manifest declares. The rest of the tree is checked against OSV, not reviewed,
+  and only as far as a lockfile on disk lists it when the install starts:
+  `package-lock.json`, `uv.lock`, `pnpm-lock.yaml`, `bun.lock` or `yarn.lock`.
+  Known malware anywhere in that lockfile blocks the install. Not checked at all:
+  what `pip`, `uv pip` or `bench pip` pulls in under a package you approved, since
+  they leave no lockfile to read (on a bench, a baseline lists each upstream app's
+  whole set, but what your own app's packages pull in beyond it is not checked);
+  and what a named install such as `npm install name@1.2.3` or `uv add
+  name==1.2.3` brings in that the lockfile did not list yet, until a later install
+  reads the new lockfile. A requirements file from `uv pip compile` lists
+  everything, so everything in it is reviewed. Extras follow the same rule: in a
+  uv project, `uvicorn[standard]` reviews `uvicorn`, and what `[standard]` adds is
+  only checked; with pip, it is not checked.
 - **A script file can hide an install.** For `npm run`, `make` or `bash x.sh`,
   the guard does not follow what the script runs. It reads a `package.json`
   script only when Claude adds words after the script's name, to check what
   those words would run. Claude is told to run any install such a script makes
   as its own command first, and anything that reaches disk unapproved is
   reported afterwards.
+- **Some unusual shell spellings of a command name are not recognised.** The
+  guard gives such a line no answer, and Claude Code's own permission rules
+  decide (a prompt in the default mode; in Auto Mode, Claude Code decides without
+  asking you). What the guard finds on disk unapproved is reported afterwards.
+  Against a deliberate attempt to get around the guard, the control is a file
+  install with [the sandbox](#optional-the-sandbox) on, which keeps the guard's
+  own files and your approvals out of reach.
+- **A file install guards only sessions started in its folder.** Claude Code
+  loads a project's hooks only for a session started in the folder that holds
+  `.claude/`. A session started in a subfolder, or in `apps/<app>` of a bench,
+  has no guard at all, and nothing warns you. Start Claude in the project folder;
+  on a bench, at the bench root. The plugin loads in every folder: in a session
+  started inside `apps/<app>`, new packages are still stopped, but bench commands
+  are refused in a confusing way, so start at the bench root there too.
 - **Some honest lines are refused.** When the guard cannot be sure how bash and
   zsh read a line, it refuses the line if it also installs something (a shell
   function, an array or a `case (pattern)` on the same line, for example). Run
@@ -1114,6 +1216,26 @@ commands confuse Claude and can let packages through the other one's path.
 - **Planning an old Frappe version can be slow.** v13 and v14 have hundreds of
   known advisories to look up. A plan stops after 10 minutes and writes nothing;
   run it again, on a better connection if you can.
+- **A first plan can pick the wrong Python.** A plan uses the lowest Python the
+  app allows, not the bench's, and with Frappe at v15.128.0 the first plan of
+  ERPNext can stop on it: see
+  [BLOCKED.md](BLOCKED.md#a-plan-stops-on-the-python-version).
+- **One bench retry is not passed on your approval yet.** After you approve a
+  package for a bench, `bench pip install name==1.2.3` (on a `dev` bench),
+  `env/bin/pip install name==1.2.3` and `uv pip install name==1.2.3 --python
+  env/bin/python` install it with no further question.
+  `env/bin/python -m pip install name==1.2.3` is not refused, but the guard does
+  not pass it on your approval: Claude Code's own permission rules decide (a
+  prompt in the default mode; in Auto Mode, Claude Code decides without asking
+  you). The guard may print that form as the line to run again; ask Claude to
+  use one of the other three (on a `test` bench, Claude hands the install to
+  you instead).
+- **`bun build` is refused**: it is Bun's bundler, not a script. `bun run build`
+  works when `package.json` has a `build` script.
+- **A very long line can run out of time.** A line of several hundred `cd`
+  commands takes the guard seconds to read, and past a limit it runs out of time.
+  With the guard on, the line is then refused; in `warn`, it goes to your normal
+  permission prompt.
 - **A custom app's first JavaScript package is not covered yet.** In a Frappe
   bench, `yarn add` in your own app is refused until the app has a Yarn Classic
   `yarn.lock`, and the guard has no supported way to create the first one.
