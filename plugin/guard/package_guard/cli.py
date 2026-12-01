@@ -495,7 +495,7 @@ def _reconcile_disk(root) -> int:
         if unresolved or lookalikes:
             vetted = " ".join(unresolved + lookalikes)
             print(f"{'Then' if established else 'Next'}: Agent tool -> subagent_type "
-                  f"package-vetter, ONCE, with the unresolved review ids [{vetted}]. Once its "
+                  f"{store.vetter_agent()}, ONCE, with the unresolved review ids [{vetted}]. Once its "
                   "report is in, approve in this order, never both kinds in one approve, at "
                   f"most {pg_hook._APPROVE_BATCH_MAX} ids per approve, each a simple standalone "
                   "command: the RECOMMEND ids first, then, after one short chat line per package "

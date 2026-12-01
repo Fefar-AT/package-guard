@@ -56,6 +56,25 @@ def plugin_root() -> str | None:
     return os.path.realpath(env) if env and plugin_mode() else None
 
 
+# The vetter subagent, by the name that launches it (the Agent tool's `subagent_type`).
+VETTER_AGENT = "package-vetter"
+# Claude Code names a plugin's agent `<plugin>:<agent>`, and this plugin is built under
+# the name `package-guard` (a test holds the two names together).
+PLUGIN_VETTER_AGENT = "package-guard:" + VETTER_AGENT
+
+
+def vetter_agent() -> str:
+    """The `subagent_type` that launches this guard's own vetter.
+
+    A file install ships the vetter as `.claude/agents/package-vetter.md`, which the
+    guard locks. A plugin ships the same file as its own agent, and only the
+    plugin-qualified name reaches that one: there the bare name is an agent the project
+    or the user defined, or none, and a user-level agent file is outside the guard's
+    lock. So each layout names, and counts, its own name only.
+    """
+    return PLUGIN_VETTER_AGENT if plugin_mode() else VETTER_AGENT
+
+
 def project_root(script_file: str | None = None) -> Path:
     env = os.environ.get("CLAUDE_PROJECT_DIR")
     if env:

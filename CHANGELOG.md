@@ -1,5 +1,26 @@
 # Release notes
 
+## v1.12.8
+
+One fix, for the plugin. If you installed the guard from files, nothing changes.
+
+**Fixed.** With the plugin, a package the guard wanted a second look at could
+never be approved. Claude started the reviewing subagent, the subagent
+reported, and the approve command still answered `no package-vetter verdict in
+this session`. Nothing was installed, and there was no way around it. The
+plugin now reads its own subagent's report. Packages the guard already
+recognises as well established were not affected, which is most of what a
+project installs.
+
+**Changed.** With the plugin, the guard listens only to the subagent the plugin
+itself ships (`package-guard:package-vetter`). A subagent of the same short
+name that a project or a user defined is not counted.
+
+**Checked.** In a Docker Sandbox with Claude Code 2.1.332, in the mode that
+skips Claude Code's own permission prompts: two packages that needed the second
+look went to the subagent, and each reached the approval prompt. In a second
+session one of them was recommended, approved on its one prompt, and installed.
+
 ## v1.12.7
 
 This release changes none of the guard's checks. The pages you read are new,

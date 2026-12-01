@@ -5238,7 +5238,8 @@ def _handle_cli(call, root, transcript_path=None) -> dict:
             "deferred: ToolSearch with query `select:SendMessage`), then ask the same vetter "
             "(SendMessage to its agent id) to resend its full report with the machine blocks; "
             "launch a new vetter only if that fails. A review id never given to a vetter needs a new "
-            "package-vetter launch with that id; do not send it to an existing vetter. "
+            f"{store.vetter_agent()} launch with that id; do not send it to an existing vetter. "
+            f"Only a launch with subagent_type {store.vetter_agent()} is counted. "
             "Approve only after a verdict has arrived.",
         )
     flagged = _flagged_in_batch(root, reports, verdicts) or _mixed_in_batch(root, reports, verdicts)
@@ -5273,7 +5274,7 @@ def _handle_cli(call, root, transcript_path=None) -> dict:
             "deny",
             "PACKAGE_GUARD_CLI_REFUSED: cannot approve — the established reputation did not hold at approve time for "
             + " | ".join(lapsed)
-            + ". Nothing was approved; launch the package-vetter with these review ids and approve "
+            + f". Nothing was approved; launch the {store.vetter_agent()} with these review ids and approve "
             "after its report has arrived.",
         )
     if malware:
@@ -5961,7 +5962,7 @@ def _render_review_required(reports, root, deferred: int = 0) -> str:
         batch = [r["review_id"] for r in unresolved if not _lookalike_of(r)]
         blocks += [
             ("NEXT ACTION (mandatory)" if not established else "UNRESOLVED ids")
-            + ": Agent tool -> subagent_type: package-vetter, ONCE, passing all "
+            + f": Agent tool -> subagent_type: {store.vetter_agent()}, ONCE, passing all "
             f"review ids [{unresolved_ids}], the intended purpose of each package, and the requirement.",
             # The vetter inherits the session's working directory, which is a
             # subdirectory as soon as the agent cd-s into the app. A relative reports

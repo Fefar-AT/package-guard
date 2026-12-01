@@ -64,7 +64,9 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
      purpose and name a successor if you know one, then run the approve
      command the denial gives for exactly those ids (rules in step 3).
    - `reputation: unresolved` — spawn the `package-vetter` subagent (Agent
-     tool, `subagent_type: package-vetter`) ONCE, passing every `review_id`
+     tool, with the `subagent_type` the denial names: `package-vetter`, or
+     `package-guard:package-vetter` when Package Guard is a plugin; a launch
+     under any other name is not counted) ONCE, passing every `review_id`
      marked unresolved, the intended purpose of each package, and the
      high-level requirement. Pass nothing else. The harness runs it in the
      background and delivers its report as a notification: tell the user it

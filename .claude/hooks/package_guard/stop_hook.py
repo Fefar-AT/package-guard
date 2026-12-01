@@ -173,6 +173,7 @@ def vetter_status(transcript_path, now=None) -> dict | None:
     agents = {}  # agent id -> tool_use id
     reported = set()
     senders = set()
+    agent_name = store.vetter_agent()
     for raw in lines:
         # Cheap pre-filter: only records that can matter are parsed.
         if (_VETTER_AGENT not in raw and _ASYNC_LAUNCH not in raw and _NOTIFICATION not in raw
@@ -187,7 +188,7 @@ def vetter_status(transcript_path, now=None) -> dict | None:
         for node in _walk(record):
             kind = node.get("type")
             if kind == "tool_use" and node.get("name") == "Agent":
-                if (node.get("input") or {}).get("subagent_type") == _VETTER_AGENT:
+                if transcript.launches_vetter(node, agent_name):
                     # Newer builds copy the request into an `api-request-blob` record with
                     # no timestamp; a copy must not erase the launch time it already has.
                     started = _parse_timestamp(record.get("timestamp"))
@@ -305,7 +306,7 @@ def render_block(pending, nag: int, root, vetters=None) -> str:
         )
     lines += [
         "Close the loop before ending the turn. Exactly one of:",
-        f"  (a) not vetted yet: Agent tool -> package-vetter with review ids [{ids}], then for "
+        f"  (a) not vetted yet: Agent tool -> {store.vetter_agent()} with review ids [{ids}], then for "
         f"every RECOMMEND run: {store.cli_command(root, 'approve', '<ids>')}. An id whose "
         "denial said `reputation: established` needs no vetter: run approve for it directly.",
         "  (b) the user said never to install it: run "

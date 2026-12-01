@@ -24,7 +24,12 @@ import json
 import re
 from datetime import datetime, timezone
 
-VETTER_AGENT = "package-vetter"
+import store
+
+# The vetter's own name. Each layout launches it under one exact name
+# (`store.vetter_agent`), and every such name contains this one, so it also
+# serves as the raw-line pre-filter.
+VETTER_AGENT = store.VETTER_AGENT
 # The Agent tool's immediate result when it backgrounds the subagent. A result
 # without this text means the harness ran it synchronously and the report is
 # already in the conversation.
@@ -690,6 +695,17 @@ def _origin(record) -> dict:
     return origin if isinstance(origin, dict) else {}
 
 
+def launches_vetter(node, agent) -> bool:
+    """`node` is an Agent tool_use that launches the vetter named `agent`.
+
+    `agent` is `store.vetter_agent()`, read once by the caller: the exact name
+    this layout's vetter is launched under. A launch under any other name --
+    another plugin's agent, or the bare name in a plugin -- is not counted.
+    """
+    return (node.get("type") == "tool_use" and node.get("name") == "Agent"
+            and (node.get("input") or {}).get("subagent_type") == agent)
+
+
 def _vetter_launches(records) -> tuple:
     """(tool_use ids, agent ids, descriptions) of every package-vetter launch.
 
@@ -701,13 +717,12 @@ def _vetter_launches(records) -> tuple:
     the harness echoes in its notification's summary (`_notification`).
     """
     launches, agents, descriptions = set(), set(), {}
+    agent_name = store.vetter_agent()
     for record in records:
         if record.get("type") != "assistant":
             continue
         for node in walk(record.get("message")):
-            if (node.get("type") == "tool_use" and node.get("name") == "Agent"
-                    and (node.get("input") or {}).get("subagent_type") == VETTER_AGENT
-                    and isinstance(node.get("id"), str)):
+            if launches_vetter(node, agent_name) and isinstance(node.get("id"), str):
                 launches.add(node["id"])
                 description = node["input"].get("description")
                 if isinstance(description, str):
@@ -737,13 +752,12 @@ def _assignments(records) -> tuple:
     review id it never saw.
     """
     by_use, by_agent = {}, {}
+    agent_name = store.vetter_agent()
     for record in records:
         if record.get("type") != "assistant":
             continue
         for node in walk(record.get("message")):
-            if (node.get("type") == "tool_use" and node.get("name") == "Agent"
-                    and (node.get("input") or {}).get("subagent_type") == VETTER_AGENT
-                    and isinstance(node.get("id"), str)):
+            if launches_vetter(node, agent_name) and isinstance(node.get("id"), str):
                 by_use[node["id"]] = set(_REVIEW_ID.findall(json.dumps(node.get("input"))))
     for record in records:
         if record.get("type") != "user":

@@ -792,7 +792,7 @@ release's plugin files:
   root. The guard left an untracked `.claude/` folder in the app's repository.
   It holds two small files of the guard's own and can be deleted.
 
-With v1.12.6 (no check changed since), the guard installed from files over an
+With v1.12.6 (no check of these commands changed since), the guard installed from files over an
 earlier build (not over v1.12.2) was sent the commands Claude sends, and real
 bench installs ran through it:
 

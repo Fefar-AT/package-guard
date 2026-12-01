@@ -1047,7 +1047,7 @@ def render_block(findings, root, header: str | None = None,
         "Close every one of these. Two routes, and Package Guard will not choose for you:",
         "  (a) REVIEW it — open reviews with this simple standalone command "
         f"(no `cd`, no `&&`):\n      {store.cli_command(root, 'reconcile', '')}".rstrip(),
-        "      then the usual loop: Agent tool -> package-vetter with the review ids, "
+        f"      then the usual loop: Agent tool -> {store.vetter_agent()} with the review ids, "
         "then one approve command for every RECOMMEND.",
         "  (b) REMOVE it — Package Guard never deletes anything itself:",
     ]
