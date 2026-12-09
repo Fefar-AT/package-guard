@@ -163,6 +163,18 @@ class ManifestScope:
     # manifest opens; "" when a word is not plain enough to write back exactly. Text for a
     # message only: never compared.
     rerun: str = dataclasses.field(default="", compare=False)
+    # npm, pnpm, Bun and Yarn, from a segment that names packages at exact versions: those
+    # names. The segment installs the version it names in place of the one package.json and
+    # the lock hold, so the hook reviews that version and not the one it replaces.
+    # Compared, so the scope of another segment of the same command (`npm ci && npm install
+    # x@2`, where `npm ci` installs the lock as it stands) stays apart and keeps its review.
+    replaces: tuple = ()
+
+
+def _replacing(scope, requests):
+    """`scope` with `replaces` set from the named requests of its own segment."""
+    names = tuple(sorted({r.name for r in requests if r.exact_version}))
+    return dataclasses.replace(scope, replaces=names) if names else scope
 
 
 @dataclass(frozen=True)
@@ -2919,13 +2931,11 @@ def _parse_npm_install(tokens, original) -> ParseResult:
             # Bare 'npm install' and 'npm ci' install the entire manifest.
             return _manifest_only(scope)
         # A named install ALSO reconciles the rest of the manifest.
-        return _package(
-            _with_save_flags(
-                (dataclasses.replace(_npm_spec_to_request(s, "install", original, manager="npm"),
-                                     ignore_scripts=not scripts) for s in specs),
-                _retry_save_flags("npm", tokens[2:])),
-            manifests=(scope,),
-        )
+        requests = tuple(_with_save_flags(
+            (dataclasses.replace(_npm_spec_to_request(s, "install", original, manager="npm"),
+                                 ignore_scripts=not scripts) for s in specs),
+            _retry_save_flags("npm", tokens[2:])))
+        return _package(requests, manifests=(_replacing(scope, requests),))
 
 
 # npm (nopt) accepts any unambiguous prefix of a long flag, and both a
@@ -2985,22 +2995,40 @@ def _refuse_npm_flag_values(args, until_positional=False):
             )
 
 
-def _npm_scope(tokens) -> ManifestScope:
-    off = bool({"--ignore-scripts", "--ignore-scripts=true"} & set(tokens))
-    return ManifestScope("npm", scripts=not off, ignore_scripts=off)
+_NPM_LOCK_ONLY_WORDS = ("--package-lock-only", "--ignore-scripts", "--ignore-scripts=true")
+
+
+def _npm_reresolve(tokens) -> ParseResult:
+    """`npm update`, `npm dedupe` and `npm audit fix` choose versions while they run. The gate
+    reads package.json and the lock as they stand before the command, so it cannot see what
+    such a command would install. Only the form that writes the lock and installs
+    nothing is accepted: `--package-lock-only --ignore-scripts`, or `--dry-run`. The install
+    that follows reads the new lock and is reviewed like any other."""
+    _refuse_npm_source_flags(tokens)
+    args = tokens[2:]
+    scripts_off = bool({"--ignore-scripts", "--ignore-scripts=true"} & set(args))
+    if "--dry-run" in args or ("--package-lock-only" in args and scripts_off):
+        return _resolve_only("npm")
+    words = " ".join(a for a in tokens[1:] if a not in _NPM_LOCK_ONLY_WORDS)
+    raise _Unsupported(
+        f"'npm {words}' chooses new versions while it runs, so they would be installed before "
+        "anyone reviewed them. Nothing was installed. Run "
+        f"'npm {words} --package-lock-only --ignore-scripts' (it rewrites package-lock.json and "
+        "installs nothing), then 'npm ci --ignore-scripts': each changed version is reviewed "
+        "before it is installed",
+        code="unsupported-form",
+    )
 
 
 def _parse_npm_update(tokens, original) -> ParseResult:
     """npm update / dedupe re-resolve dependencies from the registry."""
-    _refuse_npm_source_flags(tokens)
-    return _manifest_only(_npm_scope(tokens))
+    return _npm_reresolve(tokens)
 
 
 def _parse_npm_audit(tokens, original) -> ParseResult:
     """Only 'npm audit fix' installs; a plain audit just reports."""
     if any(arg == "fix" for arg in tokens[2:]):
-        _refuse_npm_source_flags(tokens)
-        return _manifest_only(_npm_scope(tokens))
+        return _npm_reresolve(tokens)
     return _ignore()
 
 
@@ -3490,9 +3518,9 @@ def _parse_yarn_install(tokens, original):
     # `up` and `upgrade` take no table flag: the package stays where it is recorded.
     save_flags = (_retry_save_flags("yarn", tokens[2:], _YARN_VALUE_FLAGS | {"--mode"})
                   if verb == "add" else ())
-    return _package(_with_save_flags((_pm_spec_to_request(s, "install", original, "yarn")
-                                      for s in specs), save_flags),
-                    manifests=(scope,))
+    requests = tuple(_with_save_flags((_pm_spec_to_request(s, "install", original, "yarn")
+                                       for s in specs), save_flags))
+    return _package(requests, manifests=(_replacing(scope, requests),))
 
 
 def _parse_yarn_global(tokens, original):
@@ -3575,9 +3603,9 @@ def _pm_install(manager):
         adds = ("add",) if manager == "pnpm" else ("add", "install")
         save_flags = (_retry_save_flags(manager, tokens[2:], _PM_FLAGS[manager]["value"])
                       if verb in adds else ())
-        return _package(_with_save_flags((_pm_spec_to_request(s, "install", original, manager)
-                                          for s in specs), save_flags),
-                        manifests=(scope,))
+        requests = tuple(_with_save_flags((_pm_spec_to_request(s, "install", original, manager)
+                                           for s in specs), save_flags))
+        return _package(requests, manifests=(_replacing(scope, requests),))
     return handler
 
 

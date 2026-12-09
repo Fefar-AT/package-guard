@@ -1,5 +1,48 @@
 # Release notes
 
+## v1.12.9
+
+The guard now names the fix for a vulnerable version, and it behaves better in
+a project that existed before you set it up.
+
+**New: a vulnerable version comes with its fix.** When Claude asks for a version
+with known serious vulnerabilities, the prompt names the release that clears
+them. The guard checks that release first and keeps it inside your project's
+version range where it can. The prompt says when the move is a major upgrade,
+when the fix is only days old, and when no release in your range is clean. If
+you choose to keep the version you have, you are asked once.
+
+**Fixed.**
+
+- `npm audit fix`, `npm update` and `npm dedupe` could install new versions
+  before anyone reviewed them. They are now refused unless they only rewrite
+  `package-lock.json`. Claude adds `--package-lock-only --ignore-scripts`, then
+  runs `npm ci --ignore-scripts`, and each changed version is reviewed before it
+  is installed.
+- A project that already had packages installed when you set the guard up was
+  told nothing about them. Setup and your first session now say once how many
+  there are and that they were not checked. To have them reviewed, ask Claude
+  to run the project's install command.
+- An update such as `npm install axios@0.34.0` asked you to review the old
+  version it replaced. It now reviews the new version only.
+- npm was refused in a project that has `package-lock.json` beside a
+  `yarn.lock` or a Yarn `packageManager` line. npm now works there.
+- After an upgrade, the old version's vulnerability notes showed on every later
+  install. They no longer do.
+
+**Changed.** The guard no longer ships a list of well-known packages. A package
+counts as well established on its own record: its age, its downloads and its
+source. Your own list, if you wrote one, keeps working. See
+[DETAILS.md](DETAILS.md#limits) for nine limits this release writes down, such
+as the number of prompts an old project with many packages needs the first
+time.
+
+**Checked.** In a Docker Sandbox with Claude Code 2.1.340, in the mode that
+skips Claude Code's own permission prompts, on two real open-source projects
+(a React app with 36 packages and a Django app with 15): getting each running,
+fixing its vulnerabilities, adding a package, and a teammate's clone, which
+installed with no prompts.
+
 ## v1.12.8
 
 One fix, for the plugin. If you installed the guard from files, nothing changes.

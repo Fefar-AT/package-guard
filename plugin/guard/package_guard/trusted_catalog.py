@@ -1,6 +1,7 @@
 """Per-user package identity evidence. Never writes installation approvals."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import date
@@ -9,6 +10,19 @@ from urllib.parse import urlsplit
 
 SEED_PATH = Path(__file__).with_name("trusted-packages.json")
 REGISTRIES = {"npm": "https://registry.npmjs.org", "pypi": "https://pypi.org"}
+# The guard ships no identities. Until v1.12.8 it shipped 35, and
+# `--init-user-trust` copied them to the user's file, which is never
+# overwritten. A file that still holds exactly that list is the old seed, not a
+# list its user wrote: it is read as holding no entries. The fingerprint is of
+# the parsed document, so line endings and spacing do not matter; one added,
+# removed or changed entry makes it the user's own list again.
+RETIRED_SEEDS = frozenset({"6a08bc529b4ea2201ef6ad9dd617785f7dff918ad954f8db9fddb36ada76a296"})
+NOT_LISTED = "not in the user's trusted identity catalog"
+RETIRED = "this file is the list the guard shipped until v1.12.8, which is retired and not read"
+
+
+def _fingerprint(document) -> str:
+    return hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def user_path() -> Path:
@@ -54,7 +68,8 @@ def _load(selected: Path):
     The single parser for the file: `lookup` and `describe` both go through it,
     so a catalog that reads as trusted reads as active, and one that reads as
     unavailable is unavailable everywhere. Returns (document, entries by key,
-    reviewed, expires).
+    reviewed, expires, retired). A retired seed is validated like any other
+    file and then yields no entries.
     """
     document = json.loads(selected.read_text(encoding="utf-8"))
     if (not isinstance(document, dict) or document.get("schema_version") != 1
@@ -76,7 +91,8 @@ def _load(selected: Path):
                 or not isinstance(entry["source"], str) or not entry["source"].startswith("https://")):
             raise ValueError("duplicate or invalid catalog entry")
         entries[key] = entry
-    return document, entries, reviewed, expires
+    retired = _fingerprint(document) in RETIRED_SEEDS
+    return document, ({} if retired else entries), reviewed, expires, retired
 
 
 def lookup(ecosystem: str, name: str, registry: str, repository,
@@ -85,15 +101,20 @@ def lookup(ecosystem: str, name: str, registry: str, repository,
     result = {"status": "unavailable", "catalog_version": None,
               "source": str(selected), "repository": None, "reason": None}
     try:
-        document, entries, reviewed, expires = _load(selected)
+        document, entries, reviewed, expires, retired = _load(selected)
         now = today or date.today()
         result["catalog_version"] = document["catalog_version"]
+        if not entries:
+            # Nothing is listed, so nothing can be stale: a list with no
+            # entries has no validity period to fall outside of.
+            result.update(status="not_listed", reason=RETIRED if retired else NOT_LISTED)
+            return result
         if now < reviewed or now >= expires:
             result.update(status="expired", reason="catalog outside its review validity period")
             return result
         entry = entries.get((ecosystem, normalize_name(ecosystem, name)))
         if entry is None:
-            result.update(status="not_listed", reason="not in the user's trusted identity catalog")
+            result.update(status="not_listed", reason=NOT_LISTED)
         elif registry != entry["registry"] or repository_id(repository) != repository_id(entry["repository"]):
             result.update(status="identity_mismatch", repository=entry["repository"],
                           reason="registry or repository differs from catalog")
@@ -109,20 +130,26 @@ def describe(*, path: Path | None = None, today: date | None = None) -> dict:
 
     Read-only, no network, no per-package lookup: the freeze relies on this so a
     catalog nobody is watching announces its own expiry instead of dropping the
-    established shortcut in silence. `status` is `active`, `expired`, or
-    `unavailable`; `days_left` is signed (negative once past expiry).
+    established shortcut in silence. `status` is `active`, `expired`, `empty`
+    or `unavailable`; `days_left` is signed (negative once past expiry).
+    `empty` is a list with no entries, which is what the guard ships: there is
+    no shortcut to lose, so it has no expiry to announce. `retired` says the
+    file is the list the guard used to ship.
     """
     result = {"status": "unavailable", "catalog_version": None, "source": None,
-              "expires_at": None, "days_left": None, "reason": None}
+              "expires_at": None, "days_left": None, "reason": None, "retired": False}
     try:
         # Path.home() raises RuntimeError when HOME is unset (CI): describe must
         # not crash the audit it only advises, so the path resolves inside the try.
         selected = _select_path(path)
         result["source"] = str(selected)
-        document, _entries, reviewed, expires = _load(selected)
+        document, entries, reviewed, expires, retired = _load(selected)
         now = today or date.today()
-        result.update(catalog_version=document["catalog_version"],
-                      expires_at=document["expires_at"], days_left=(expires - now).days)
+        result.update(catalog_version=document["catalog_version"], retired=retired)
+        if not entries:
+            result.update(status="empty", reason=RETIRED if retired else None)
+            return result
+        result.update(expires_at=document["expires_at"], days_left=(expires - now).days)
         if now < reviewed or now >= expires:
             result.update(status="expired", reason="catalog outside its review validity period")
         else:

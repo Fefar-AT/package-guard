@@ -1017,6 +1017,32 @@ def mode_row(target: Path) -> tuple[bool, str]:
     return True, f"mode: {pg_mode.describe(current)}"
 
 
+def preexisting_note(target: Path) -> str:
+    """One line about packages already installed in `target`, or "". Package Guard checks a
+    package when it is installed, so what was installed before setup was never checked, and
+    setup is the first moment to say so. Reads the disk only: no scan of the packages and
+    no network. Silent once the guard has taken its first disk record, and on any error."""
+    if (target / ".claude" / "package-guard" / ".disk-state.json").exists():
+        return ""
+    guard = SOURCE / HOOK_DIR
+    if not guard.is_dir():
+        guard = SOURCE / "guard" / "package_guard"
+    try:
+        sys.path.insert(0, str(guard))
+        import disk_guard
+        packages, _scopes = disk_guard.collect(target, root=target)
+        summary = disk_guard.preexisting_summary(disk_guard.preexisting_unchecked(target, packages))
+    except Exception:  # noqa: BLE001 - a note, never a failed setup
+        return ""
+    finally:
+        sys.path.pop(0)
+    if not summary:
+        return ""
+    return (f"note  {summary} already installed here. Package Guard checks a package when it is "
+            "installed, so these were not checked. To have them reviewed, ask Claude to run the "
+            "project's install command (npm ci, uv sync, pip install -r requirements.txt).")
+
+
 def _remove_file_install(target: Path) -> list[str]:
     """Remove the copied code, hook entries, deny rules and sandbox block."""
     changed = []
@@ -1209,7 +1235,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="also turn on the strict Claude Code sandbox; "
                              "it confines every Bash command in the project")
     parser.add_argument("--init-user-trust", action="store_true",
-                        help="seed the shared per-user identity catalog if absent; never overwrite")
+                        help="create the per-user identity catalog, with no entries, if absent; never overwrite")
     args = parser.parse_args(argv)
 
     if sys.version_info < (3, 11):
@@ -1244,8 +1270,11 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"{'pass' if ok else 'MISSING'}  {what}")
                 return 0 if all(ok for ok, _ in rows) else 1
             migrating = has_file_install(target)
+            note = preexisting_note(target)
             for line in install_plugin(target):
                 print(line)
+            if note:
+                print(note)
             print("")
             if migrating:
                 # The removed hook code and settings.json entries are committed too: a teammate
@@ -1280,7 +1309,10 @@ def main(argv: list[str] | None = None) -> int:
             print("Restart the Claude Code session for the hooks to unload.")
             return 0
         upgraded = (target / HOOK_DIR).exists()
+        note = "" if upgraded else preexisting_note(target)
         changed = install(target, args.sandbox)
+        if note:
+            changed.append(note)
         seed_error = None
         if args.init_user_trust:
             # The project install is complete by now; a seed that cannot

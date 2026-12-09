@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import tomllib
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1027,9 +1028,12 @@ def npm_range_admits(spec, version):
 
 
 def _vet_npm(request, mandatory):
-    """(version, evidence, provenance, risk, repository, continuity, history)
-    for one npm request. `history` is False when the review could not read
-    the package's release history (`_vet_npm_version_document`)."""
+    """(version, evidence, provenance, risk, repository, continuity, history,
+    releases, every) for one npm request. `history` is False when the review could
+    not read the package's release history (`_vet_npm_version_document`), and
+    `releases` (version -> publish time, deprecated releases left out) and
+    `every` (version -> {at, deprecated}, every release) are then None; the
+    fix of a serious advisory is looked up in them (`fix_evidence`)."""
     encoded = urllib.parse.quote(request.display_name, safe="@")
     try:
         meta = _mandatory_json(f"{store_registry(request)}/{encoded}")
@@ -1089,7 +1093,12 @@ def _vet_npm(request, mandatory):
         continuity = _release_continuity(versions, version, settled)
     evidence, provenance, risk, repository = _npm_evidence(
         meta, version, version_meta, versions, times, cooldown, cooldown_unavailable, settled)
-    return version, evidence, provenance, risk, repository, continuity, True
+    releases = {v: times.get(v) for v, m in versions.items()
+                if isinstance(m, dict) and not m.get("deprecated")}
+    # Every release with its date and deprecation, for the line notice of `fix_evidence`.
+    every = {v: {"at": times.get(v), "deprecated": bool(m.get("deprecated"))}
+             for v, m in versions.items() if isinstance(m, dict)}
+    return version, evidence, provenance, risk, repository, continuity, True, releases, every
 
 
 def _vet_npm_version_document(request, mandatory, encoded):
@@ -1126,7 +1135,7 @@ def _vet_npm_version_document(request, mandatory, encoded):
     evidence, provenance, risk, repository = _npm_evidence(
         version_meta, version, version_meta, None, {}, None, cooldown_unavailable, None)
     risk.insert(0, HISTORY_TOO_LARGE)
-    return version, evidence, provenance, risk, repository, None, False
+    return version, evidence, provenance, risk, repository, None, False, None, None
 
 
 def _npm_evidence(meta, version, version_meta, versions, times, cooldown, cooldown_unavailable,
@@ -2205,7 +2214,12 @@ def _vet_pypi(request, mandatory, python=None, source=None, assume=None):
                     "download) is fetched from PyPI and run at install time, unreviewed")
     # PyPI attestations live behind a separate integrity endpoint the review
     # does not call, so provenance is unknown here rather than absent.
-    return version, evidence, None, risk, {"repository": repository, "yanked": bool(info.get("yanked"))}
+    return version, evidence, None, risk, {
+        "repository": repository, "yanked": bool(info.get("yanked")),
+        # A serious advisory's fix is looked up here: live releases only.
+        "releases": _pypi_candidates(releases) if releases else None,
+        "every": ({v: {"at": at, "deprecated": False} for v, at in _pypi_candidates(releases).items()}
+                  if releases else None)}
 
 
 def is_fresh_version(report: dict, now: datetime | None = None) -> bool:
@@ -2639,7 +2653,8 @@ def _osv_vulns(result) -> list:
     return vulns
 
 
-def _query_osv(ecosystem: str, name: str, version: str):
+def _osv_records(ecosystem: str, name: str, version: str) -> list:
+    """The full OSV records for one exact version: one query, validated."""
     payload = {
         "package": {"name": name, "ecosystem": _OSV_ECOSYSTEM[ecosystem]},
         "version": version,
@@ -2647,10 +2662,827 @@ def _query_osv(ecosystem: str, name: str, version: str):
     result = _mandatory_json(OSV_QUERY_URL, data=payload)
     if result is None:
         raise ProviderError("OSV query returned no response")
-    vulns = _osv_vulns(result)
+    return _osv_vulns(result)
+
+
+def _osv_ids(vulns) -> tuple:
     ids = [v["id"] for v in vulns]
     details = [{"id": v["id"], "summary": v.get("summary")} for v in vulns]
     return ids, details
+
+
+def _query_osv(ecosystem: str, name: str, version: str):
+    return _osv_ids(_osv_records(ecosystem, name, version))
+
+
+# ---------------------------------------------------------------------------
+# The advisories of the reviewed version and the release that fixes them,
+# parsed from the OSV records the review already holds.
+# ---------------------------------------------------------------------------
+
+# Advisory text is written by whoever files the advisory: untrusted, like
+# researched content. Stored one line, without control or format characters,
+# and cut at this length.
+ADVISORY_SUMMARY_CHARS = 200
+SEVERITIES = ("LOW", "MODERATE", "HIGH", "CRITICAL")
+_SERIOUS = ("HIGH", "CRITICAL")
+_ADVISORY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
+_NPM_BOUND = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
+_PYPI_BOUND = re.compile(r"(\d+(?:\.\d+)*)(.*)")
+_PYPI_POST = re.compile(r"[.-]?(?:post|rev|r)(\d*)")
+
+
+def plain_text(value, limit: int) -> str | None:
+    """Untrusted text as one line: control and format characters (Unicode Cc
+    and Cf: bidi overrides, zero-width marks) dropped, whitespace collapsed,
+    cut at `limit` with an ellipsis. None when nothing is left."""
+    if not isinstance(value, str):
+        return None
+    text = "".join(" " if ch in "\t\n\r\x0b\x0c" else ch for ch in value
+                   if ch in "\t\n\r\x0b\x0c" or unicodedata.category(ch) not in ("Cc", "Cf"))
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[:max(1, limit - 1)].rstrip() + "…"
+    return text or None
+
+
+def _bound_key(ecosystem: str, version):
+    """An order key for a version or an OSV range bound, or None.
+
+    `_stable_key` reads final releases only, and OSV bounds are often
+    prereleases (`3.2a1`, `15.0.0-canary.1`). Here a prerelease ranks below its
+    final release, and prereleases of one release are ordered among themselves
+    (`_pre_key`), so a range from `2.0.0-rc.1` to `2.0.0-rc.3` ends before
+    2.0.0. `0` is OSV's "every version"."""
+    if not isinstance(version, str):
+        return None
+    if version == "0":
+        return ((0,), 0, ())
+    if ecosystem == "npm":
+        match = _NPM_BOUND.fullmatch(version)
+        if not match:
+            return None
+        pre = match.group(4)
+        return (tuple(int(p) for p in match.group(1, 2, 3)), 0 if pre else 1,
+                _pre_key("npm", pre[1:]) if pre else ())
+    if "!" in version or "+" in version:
+        return None  # an epoch or a local version: not read, so never misplaced
+    match = _PYPI_BOUND.fullmatch(version.lower())
+    if not match:
+        return None
+    parts = [int(p) for p in match.group(1).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    rest = match.group(2)
+    if not rest:
+        return (tuple(parts), 1, ())
+    post = _PYPI_POST.fullmatch(rest)
+    if post:
+        return (tuple(parts), 2, (int(post.group(1) or 0),))
+    pre = _pre_key("pypi", rest) if not re.search(r"post|rev|-\d", rest) else ()
+    # a, b, rc, dev: before the final release. Anything else (a dev of a post
+    # release, an implicit post `1.0-1`) is not read.
+    return (tuple(parts), 0, pre) if pre else None
+
+
+_PYPI_PRE = re.compile(r"(alpha|a|beta|b|preview|pre|rc|c)[._-]?(\d*)")
+_PYPI_DEV = re.compile(r"dev[._-]?(\d*)")
+_PYPI_PRE_RANK = {"alpha": 1, "a": 1, "beta": 2, "b": 2, "preview": 3, "pre": 3, "rc": 3, "c": 3}
+
+
+def _pre_key(ecosystem: str, text: str) -> tuple:
+    """An order key for the prerelease part of a version: npm's dot-separated
+    identifiers by semver's rules (numbers below words), PyPI's dev < a < b <
+    rc with their numbers, a `.devN` below the release it precedes. Text it cannot read keys as () and ties."""
+    if ecosystem == "npm":
+        return tuple((0, int(part), "") if part.isdigit() else (1, 0, part) for part in text.split("."))
+    text = text.lower()
+    dev = _PYPI_DEV.search(text)
+    rest = _PYPI_DEV.sub("", text).strip("._-")
+    pre = _PYPI_PRE.fullmatch(rest)
+    if (rest and not pre) or (not pre and not dev):
+        return ()  # `1.0.final`, `2.0.0-patch3`: not read
+    # (phase, number, then 0 for a .devN of it, which comes first, else 1): 2.0.dev1 <
+    # 2.0a1 < 2.0rc1.dev2 < 2.0rc1.
+    phase = (_PYPI_PRE_RANK[pre.group(1)], int(pre.group(2) or 0)) if pre else (0, 0)
+    return (*phase, 0 if dev else 1, int(dev.group(1) or 0) if dev else 0)
+
+
+def _final_text(ecosystem: str, value):
+    """A range bound as the final release it names (`v2.0.0` and `2.0.0+build`
+    are 2.0.0 on npm), or None for a prerelease or a bound not read."""
+    if _stable_key(ecosystem, value) is not None:
+        return value
+    match = _NPM_BOUND.fullmatch(value) if ecosystem == "npm" and isinstance(value, str) else None
+    plain = ".".join(match.group(1, 2, 3)) if match and not match.group(4) else None
+    return plain if plain and _stable_key(ecosystem, plain) is not None else None
+
+
+def _range_end(ecosystem: str, events, key):
+    """For one OSV range and a version key: None when the version is outside
+    it, `(False, None, None)` when the range cannot be read, otherwise
+    `(True, fixed, after)` where `fixed` is the `fixed` event that ends the
+    stretch holding the version, or None (`last_affected`, no end, a prerelease
+    fix), and `after` the `last_affected` release that ends it, or None."""
+    points = []
+    for event in events if isinstance(events, list) else ():
+        if not isinstance(event, dict):
+            continue
+        for kind in ("introduced", "fixed", "last_affected"):
+            if kind in event:
+                bound = _bound_key(ecosystem, event[kind])
+                if bound is None:
+                    return False, None, None
+                points.append((bound, kind, event[kind]))
+    starts = [bound for bound, kind, _v in points if kind == "introduced" and bound <= key]
+    if not starts:
+        return None
+    start = max(starts)
+    for bound, kind, _v in points:
+        if (kind == "fixed" and start < bound <= key) or (kind == "last_affected" and start <= bound < key):
+            return None  # the stretch that holds the version ended before it
+    ends = sorted((bound, kind, value) for bound, kind, value in points
+                  if (kind == "fixed" and bound > key) or (kind == "last_affected" and bound >= key))
+    if not ends:
+        return True, None, None
+    _bound, kind, value = ends[0]
+    final = _final_text(ecosystem, value)
+    if kind == "last_affected":
+        return True, None, final
+    if final is None:
+        # A prerelease fix: no final release to name, but the fix is after it.
+        return True, None, value if _bound_key(ecosystem, value) is not None else None
+    return True, final, None
+
+
+def _record_fix(record: dict, ecosystem: str, name: str, version: str):
+    """(holds the version, fix) of one OSV record for this package only.
+
+    Only `affected[]` entries naming this package in this ecosystem count (a
+    record may list scrapy beside brotli, lodash-es beside lodash), and only
+    SEMVER and ECOSYSTEM ranges. Several ranges holding the version need every
+    one of their fixes, so the highest; one with no fix means none."""
+    key = _bound_key(ecosystem, version)
+    if key is None:
+        return False, None, None
+    wanted = _pypi_normalise(name) if ecosystem == "pypi" else name
+    holds, fixes, unfixed, afters = False, [], False, []
+    for affected in record.get("affected") or []:
+        package = affected.get("package") if isinstance(affected, dict) else None
+        if not isinstance(package, dict) or package.get("ecosystem") != _OSV_ECOSYSTEM[ecosystem]:
+            continue
+        found = package.get("name")
+        found = _pypi_normalise(found) if ecosystem == "pypi" and isinstance(found, str) else found
+        if found != wanted:
+            continue
+        for span in affected.get("ranges") or []:
+            if not isinstance(span, dict) or span.get("type") not in ("SEMVER", "ECOSYSTEM"):
+                continue
+            end = _range_end(ecosystem, span.get("events"), key)
+            if end is None or end[0] is False:
+                continue
+            holds = True
+            if end[1] is None:
+                unfixed = True
+                if end[2] is not None:
+                    afters.append(end[2])
+                else:
+                    afters.append(None)
+            else:
+                fixes.append(end[1])
+    if not holds or unfixed or not fixes:
+        # Every stretch holding it ends in `last_affected` (or a prerelease fix): the
+        # fix is after the highest. One that ends in a final fix leaves none.
+        after = (max(afters, key=lambda v: _bound_key(ecosystem, v))
+                 if holds and afters and None not in afters and not fixes else None)
+        return holds, None, after
+    return True, max(fixes, key=lambda v: _stable_key(ecosystem, v)), None
+
+
+def _severity_of(record: dict):
+    specific = record.get("database_specific")
+    word = specific.get("severity") if isinstance(specific, dict) else None
+    word = word.upper() if isinstance(word, str) else None
+    word = "MODERATE" if word == "MEDIUM" else word
+    return word if word in SEVERITIES else None
+
+
+def _reviewed_flag(record: dict) -> bool:
+    specific = record.get("database_specific")
+    return isinstance(specific, dict) and specific.get("github_reviewed") is True
+
+
+def osv_advisories(ecosystem: str, name: str, version: str, vulns) -> list:
+    """One entry per non-malware OSV record of the reviewed version.
+
+    `{id, summary, aliases, same_as, severity, reviewed, fixed, serious}`.
+    Records for one vulnerability under several ids (a GHSA and a PYSEC that
+    alias each other or share a CVE) form a group: a record without a severity
+    takes the highest of its group, a group with a GitHub-reviewed record is
+    reviewed, and a reviewed record that holds the version decides the group's
+    fix, so two ids never disagree silently. `fixed_after` is the
+    `last_affected` release when the range ends there (every later release is
+    clear of it). Serious: HIGH, CRITICAL, or an unknown severity with a fix
+    or a `fixed_after`."""
+    records = [v for v in vulns or () if isinstance(v, dict) and isinstance(v.get("id"), str)
+               and not v["id"].startswith("MAL-")]
+    names = []
+    for record in records:
+        aliases = record.get("aliases") if isinstance(record.get("aliases"), list) else []
+        names.append({record["id"]} | {a for a in aliases if isinstance(a, str)})
+    parent = list(range(len(records)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(records)):
+        for j in range(i):
+            if names[i] & names[j]:
+                parent[root(i)] = root(j)
+    own = [_record_fix(record, ecosystem, name, version) for record in records]
+    groups = {}
+    for i in range(len(records)):
+        groups.setdefault(root(i), []).append(i)
+    rank = {word: n for n, word in enumerate(SEVERITIES)}
+    out = []
+    for i, record in enumerate(records):
+        members = groups[root(i)]
+        severity = _severity_of(record) or max(
+            (_severity_of(records[m]) for m in members if _severity_of(records[m])),
+            key=lambda word: rank[word], default=None)
+        reviewed = any(_reviewed_flag(records[m]) for m in members)
+        deciding = [m for m in members if _reviewed_flag(records[m]) and own[m][0]]
+        if deciding and not (_reviewed_flag(record) and own[i][0]):
+            fixes = [own[m][1] for m in deciding]
+            fixed = None if None in fixes else max(fixes, key=lambda v: _stable_key(ecosystem, v))
+            afters = [own[m][2] for m in deciding]
+            after = (max(afters, key=lambda v: _bound_key(ecosystem, v))
+                     if fixed is None and afters and None not in afters else None)
+            source = deciding
+        else:
+            fixed, after, source = own[i][1], own[i][2], [i]
+        severity = severity or "unknown"
+        aliases = [a for a in record.get("aliases") or [] if isinstance(a, str) and _ADVISORY_ID.fullmatch(a)]
+        out.append({
+            "id": record["id"],
+            "summary": plain_text(record.get("summary") or record.get("details"), ADVISORY_SUMMARY_CHARS),
+            "aliases": aliases[:20],
+            "same_as": [records[m]["id"] for m in members if m != i],
+            "severity": severity,
+            "reviewed": reviewed,
+            "fixed": fixed,
+            "fixed_after": after,
+            "serious": severity in _SERIOUS or (severity == "unknown" and (fixed or after) is not None),
+            "_source": [records[m] for m in source],
+        })
+    return out
+
+
+# The release a vulnerable version should move to.
+# It is looked for inside the range the project itself declares for the
+# package, checked against OSV before it is named, and a release outside that
+# range is only ever one of two choices the developer makes.
+
+# Extra OSV calls one review may spend checking the releases it names. Each is
+# optional, like the reputation calls: a failure, the cap or the deadline names the release
+# as not checked and never denies. A call starts only when it ends before the
+# hook's deadline (`set_retry_deadline`), so the budget arithmetic is unchanged.
+FIX_CHECK_CALLS = 3
+# A line whose newest release is older than this, while a newer line released
+# since, looks unmaintained.
+UNMAINTAINED_LINE_DAYS = 365
+# The line also looks unmaintained when the release that clears the advisories
+# outside the range came out more than this long after the line's newest
+# release: the newer line shipped the fix and the old line did not follow.
+FIX_LAG_DAYS = 90
+MAJOR_LINE = "major line"
+# A date-versioned package (`CALVER_MAJOR`) with no declared range: its first
+# number is a year, so its "major line" would end with the year. Every later
+# release is looked at instead.
+LATER_RELEASES = "later releases"
+
+
+def _major(ecosystem: str, version):
+    key = _stable_key(ecosystem, version) if isinstance(version, str) else None
+    if key is None:
+        return None
+    return key[0] if ecosystem == "npm" else key[0][0]
+
+
+# A first component this large is a year (certifi 2024.8.30), not a major: a
+# date-versioned package changes it every year, and that is no major upgrade.
+CALVER_MAJOR = 1000
+
+
+def major_upgrade(ecosystem: str, old, new) -> bool:
+    """Whether `new` moves to a higher major than `old` (a version, or the line
+    number). A prerelease counts by its own major; a downgrade, the same major
+    and date versions are not major upgrades."""
+    def major(version):
+        if isinstance(version, int):
+            return version
+        key = _bound_key(ecosystem, version) if isinstance(version, str) and version != "0" else None
+        return key[0][0] if key else None
+    before, after = major(old), major(new)
+    return before is not None and after is not None and before < after < CALVER_MAJOR
+
+
+def _declared_npm(name: str, directory):
+    import manifest
+    for found, spec in manifest._npm_dep_specs(directory):
+        if found == name and isinstance(spec, str):
+            return spec.strip(), "package.json"
+    return None
+
+
+def _pyproject_requirements(data) -> list:
+    """Every requirement string a pyproject.toml declares: [project] dependencies and
+    optional-dependencies, [dependency-groups] and uv's dev-dependencies."""
+    out = []
+    project = data.get("project") if isinstance(data.get("project"), dict) else {}
+    out += project.get("dependencies") or [] if isinstance(project.get("dependencies"), list) else []
+    optional = project.get("optional-dependencies")
+    for group in (optional.values() if isinstance(optional, dict) else ()):
+        out += group if isinstance(group, list) else []
+    groups = data.get("dependency-groups")
+    for group in (groups.values() if isinstance(groups, dict) else ()):
+        out += group if isinstance(group, list) else []
+    uv = (data.get("tool") or {}).get("uv") if isinstance(data.get("tool"), dict) else None
+    dev = uv.get("dev-dependencies") if isinstance(uv, dict) else None
+    out += dev if isinstance(dev, list) else []
+    return [r for r in out if isinstance(r, str)]
+
+
+def _declared_pypi(name: str, directory):
+    path = Path(directory) / "pyproject.toml"
+    if not path.is_file():
+        return None
+    with path.open("rb") as handle:
+        data = tomllib.load(handle)
+    # Every requirement naming the package: a bare name says nothing about the
+    # range, and two different ranges leave none (the major line stands in).
+    ranges = set()
+    for requirement in _pyproject_requirements(data if isinstance(data, dict) else {}):
+        parsed = requirement_specifiers(requirement)
+        found = _BUILD_REQUIREMENT.match(requirement.split(";", 1)[0])
+        if not found or _pypi_normalise(found.group("name")) != _pypi_normalise(name):
+            continue
+        if parsed is None:
+            return "unreadable", "pyproject.toml"
+        specifiers, _named = parsed
+        if specifiers:
+            ranges.add(",".join(op + bound for op, bound in specifiers))
+    if len(ranges) != 1:
+        return None
+    return ranges.pop(), "pyproject.toml"
+
+
+def _exact_spec(ecosystem: str, spec: str) -> bool:
+    if ecosystem == "npm":
+        return bool(_SEMVER.fullmatch(spec.lstrip("=v").strip()))
+    parsed = requirement_specifiers(f"x{spec}")
+    return parsed is not None and len(parsed[0]) == 1 and parsed[0][0][0] == "==" \
+        and not parsed[0][0][1].endswith(".*")
+
+
+def range_admits(ecosystem: str, fix_range: dict, version: str) -> bool:
+    """Whether the range of `fix_range` admits the final release `version`."""
+    if _stable_key(ecosystem, version) is None:
+        return False
+    if fix_range.get("source") == MAJOR_LINE:
+        return _major(ecosystem, version) == fix_range.get("line")
+    if fix_range.get("source") == LATER_RELEASES:
+        base = _stable_key(ecosystem, str(fix_range.get("spec", ""))[2:])
+        return base is not None and _stable_key(ecosystem, version) >= base
+    spec = fix_range.get("spec")
+    if ecosystem == "npm":
+        return npm_range_admits(spec, version) is True
+    parsed = requirement_specifiers(f"x{spec}")
+    return parsed is not None and all(_specifier_allows(version, op, bound) for op, bound in parsed[0])
+
+
+# A declared range the prompt and denial can print (`hook._fix_range` reads the
+# same pattern): digits and range operators only, with at least one digit. A
+# manifest is the project's own text and may be anyone's, so a spec with
+# letters in it (a prerelease tag, or prose after `||`) is not used, and the
+# major line stands in.
+RANGE_TEXT = re.compile(r"(?=[^0-9]*[0-9])[0-9xX.*^~<>=!|, -]{1,64}")
+
+
+def _manifest_dir(directory, root, filename: str):
+    """The nearest directory at or above `directory`, no higher than `root`,
+    that holds `filename`: the manifest npm or uv acts on for a command run in
+    a subdirectory. `directory` itself when `root` is not above it."""
+    here = Path(directory)
+    chain = [here]
+    if root is not None:
+        try:
+            top, start = Path(root).resolve(), here.resolve()
+        except OSError:
+            top = start = None
+        if top is not None and (start == top or top in start.parents):
+            chain = [start, *[p for p in start.parents if p == top or top in p.parents]]
+    return next((d for d in chain if (d / filename).is_file()), here)
+
+
+def fix_range(ecosystem: str, name: str, version: str, directory=None, root=None):
+    """{spec, source, line}: the range a fix is looked for in, or None when the
+    reviewed version is not a final release.
+
+    The range the project declares for this package in its own package.json or
+    pyproject.toml (`source` names the file), the nearest one at or above
+    `directory` inside `root`; other packages' requirements
+    (peer dependencies) are never read. With no declaration, an exact pin, a
+    range this reader cannot judge or one that does not admit the reviewed
+    version, the major line of the reviewed version (`0.x` for 0.21.0: the
+    major number, not caret's rule for 0.x)."""
+    major = _major(ecosystem, version)
+    if major is None:
+        return None
+    line = ({"spec": f">={version}", "source": LATER_RELEASES, "line": major}
+            if major >= CALVER_MAJOR and RANGE_TEXT.fullmatch(f">={version}")
+            else {"spec": f"{major}.x", "source": MAJOR_LINE, "line": major})
+    if directory is None:
+        return line
+    try:
+        declared = (_declared_npm(name, _manifest_dir(directory, root, "package.json"))
+                    if ecosystem == "npm"
+                    else _declared_pypi(name, _manifest_dir(directory, root, "pyproject.toml")))
+    except Exception:  # an unreadable manifest is no declaration
+        return line
+    if not declared or declared[0] == "unreadable" or _exact_spec(ecosystem, declared[0]) \
+            or not RANGE_TEXT.fullmatch(declared[0]):
+        return line
+    found = {"spec": declared[0], "source": declared[1], "line": major}
+    return found if range_admits(ecosystem, found, version) else line
+
+
+def _record_holds(record: dict, ecosystem: str, name: str, version: str, read: bool = False) -> bool:
+    """Whether one OSV record affects `version` of this package. A range that
+    cannot be read counts as holding it: a release is cleared only when every
+    range says so. With `read`, only a range that was read and holds it counts
+    (`_known`: whether this parser can place the record at all)."""
+    key = _bound_key(ecosystem, version)
+    if key is None:
+        return not read
+    wanted = _pypi_normalise(name) if ecosystem == "pypi" else name
+    for affected in record.get("affected") or []:
+        package = affected.get("package") if isinstance(affected, dict) else None
+        if not isinstance(package, dict) or package.get("ecosystem") != _OSV_ECOSYSTEM[ecosystem]:
+            continue
+        found = package.get("name")
+        found = _pypi_normalise(found) if ecosystem == "pypi" and isinstance(found, str) else found
+        if found != wanted:
+            continue
+        for span in affected.get("ranges") or []:
+            if not isinstance(span, dict) or span.get("type") not in ("SEMVER", "ECOSYSTEM"):
+                continue
+            end = _range_end(ecosystem, span.get("events"), key)
+            if end is not None and (end[0] is True or not read):
+                return True
+    return False
+
+
+def _serious_groups(advisories: list) -> list:
+    """The serious advisories, one group per vulnerability (`same_as`):
+    [{ids, records, reviewed}]."""
+    groups = []
+    for advisory in advisories:
+        if not advisory.get("serious"):
+            continue
+        ids = {advisory["id"], *advisory.get("same_as", ())}
+        group = next((g for g in groups if g["ids"] & ids), None)
+        if group is None:
+            group = {"ids": set(), "records": [], "reviewed": False}
+            groups.append(group)
+        group["ids"] |= ids
+        group["records"] += list(advisory.get("_source") or ())
+        group["reviewed"] = group["reviewed"] or bool(advisory.get("reviewed"))
+    return groups
+
+
+def _known(groups: list, ecosystem: str, name: str, version: str) -> list:
+    """Mark each group `known` when one of its records holds `version` by a range
+    this parser reads; a group it cannot place is never counted as cleared."""
+    for group in groups:
+        group["known"] = any(_record_holds(r, ecosystem, name, version, read=True) for r in group["records"])
+    return groups
+
+
+def _clears(group: dict, ecosystem: str, name: str, version: str) -> bool:
+    return group.get("known", True) and bool(group["records"]) and not any(
+        _record_holds(record, ecosystem, name, version) for record in group["records"])
+
+
+class _Checker:
+    """The optional OSV calls of one review: at most FIX_CHECK_CALLS, each only
+    when it ends before the hook's deadline. `query` replaces the call in tests.
+    A version asked once is answered from memory, and every record OSV returned
+    is kept in `learned`, so the stay reuses what the walk found."""
+
+    def __init__(self, ecosystem: str, name: str, calls: int = None, query=None):
+        self.ecosystem, self.name = ecosystem, name
+        self.left = FIX_CHECK_CALLS if calls is None else calls
+        self.query = query
+        self.seen, self.learned = {}, []
+
+    def __call__(self, version: str):
+        """("osv", records) or (why not checked, None)."""
+        if version in self.seen:
+            return self.seen[version]
+        how, records = self._ask(version)
+        if records is not None:
+            self.seen[version] = (how, records)
+            self.learned += [r for r in records if isinstance(r, dict)]
+        return how, records
+
+    def _ask(self, version: str):
+        if self.left <= 0:
+            return "call cap", None
+        deadline = _retry_deadline
+        if deadline is not None and time.monotonic() + TIMEOUT_SECONDS > deadline:
+            return "deadline", None
+        self.left -= 1
+        try:
+            if self.query is not None:
+                return "osv", _osv_vulns(self.query(self.ecosystem, self.name, version))
+            payload = {"package": {"name": self.name, "ecosystem": _OSV_ECOSYSTEM[self.ecosystem]},
+                       "version": version}
+            result = _request_json(OSV_QUERY_URL, data=payload)
+            if result is None:
+                return "provider failed", None
+            return "osv", _osv_vulns(result)
+        except Exception:  # optional: never a denial
+            return "provider failed", None
+
+
+def _malware_ids(records) -> list:
+    return [r["id"] for r in records or () if isinstance(r, dict) and str(r.get("id", "")).startswith("MAL-")]
+
+
+def _malware_covers(record: dict, ecosystem: str, name: str, version: str) -> bool:
+    """Whether a malware record names `version` of this package: by a range, or
+    in the versions it lists one by one, as malware records usually do."""
+    if _record_holds(record, ecosystem, name, version):
+        return True
+    wanted = _pypi_normalise(name) if ecosystem == "pypi" else name
+    for affected in record.get("affected") or []:
+        package = affected.get("package") if isinstance(affected, dict) else None
+        if not isinstance(package, dict) or package.get("ecosystem") != _OSV_ECOSYSTEM[ecosystem]:
+            continue
+        found = package.get("name")
+        found = _pypi_normalise(found) if ecosystem == "pypi" and isinstance(found, str) else found
+        if found == wanted and version in (affected.get("versions") or []):
+            return True
+    return False
+
+
+def _assess(ecosystem, name, version, groups, check) -> dict:
+    """How one candidate release stands against the reviewed version's serious
+    advisories (`groups`), in one place for the fix, the stay and the move.
+
+    `{how, malware, held, own, theirs}`. OSV is asked about the candidate
+    itself (`check`, optional). Its answer decides: `held` are the groups of
+    the reviewed version the candidate still has, by their ranges or because
+    OSV lists one of their ids for it (two ids of one vulnerability may
+    disagree on the range, and an id is never cleared against OSV's own
+    answer); `own` are the serious vulnerabilities it has that
+    the reviewed version does not; `theirs` is both. Not asked (`how` says
+    why), the ranges and the records OSV already returned for other releases
+    stand in, a malware record among them included, and the candidate is
+    named as not checked."""
+    how, records = check(version)
+    malware = _malware_ids(records)
+    if records is None:
+        learned = [r for r in getattr(check, "learned", ()) if isinstance(r, dict)]
+        malware = sorted({r["id"] for r in learned if str(r.get("id", "")).startswith("MAL-")
+                          and _malware_covers(r, ecosystem, name, version)})
+        records = [r for r in learned if _record_holds(r, ecosystem, name, version)]
+    records = [r for r in records if isinstance(r, dict) and not str(r.get("id", "")).startswith("MAL-")]
+    theirs = _known(_serious_groups(osv_advisories(ecosystem, name, version, records)), ecosystem, name, version)
+    # Any record OSV lists for the release, whatever severity it reads as there.
+    listed = {r.get("id") for r in records}
+    held = [g for g in groups if not _clears(g, ecosystem, name, version) or g["ids"] & listed]
+    ids = {i for g in groups for i in g["ids"]}
+    return {"how": how, "malware": malware, "held": held, "theirs": theirs,
+            "own": [t for t in theirs if not (t["ids"] & ids)]}
+
+
+def _first_clean(ecosystem, name, candidates, groups, check, passed):
+    """The lowest of `candidates` (ascending) with nothing open: no serious
+    advisory of the reviewed version and none of its own. (version,
+    assessment) or None. A candidate OSV could not be asked about is named
+    too, as not checked, but only when nothing already known holds it. One
+    with advisories is passed over, and the walk skips, without a call, the
+    later releases those advisories hold too; a malware record passes it over
+    as well."""
+    must = list(groups)
+    for version in candidates:
+        if not all(_clears(group, ecosystem, name, version) for group in must):
+            continue
+        found = _assess(ecosystem, name, version, groups, check)
+        if found["malware"]:
+            passed.append({"version": version, "advisories": found["malware"]})
+            continue
+        # Nothing open: by OSV's answer, or, when it could not be asked, by the
+        # ranges and the records it already returned (then named as not checked).
+        if not (found["held"] or found["own"]):
+            return version, found
+        passed.append({"version": version,
+                       "advisories": sorted(i for g in found["held"] + found["own"] for i in g["ids"])})
+        # Later releases these hold are skipped without a call. A group no range
+        # places is left out: it would skip every later release unseen.
+        must += [group for group in found["theirs"] if group.get("known")]
+    return None
+
+
+def _best_stay(ecosystem, name, inside, groups, check, passed):
+    """The release inside the range to stay on when none is clean: the one the
+    ranges say clears the most serious advisories, the newest on a tie (it
+    carries the line's other fixes). (version, assessment) or None. Never a
+    release OSV lists as malware, and never one that clears nothing, by the
+    ranges or by OSV's answer for it."""
+    malware = {p["version"] for p in passed if _malware_ids([{"id": i} for i in p.get("advisories") or ()])}
+
+    def cleared(version):
+        return sum(1 for g in groups if _clears(g, ecosystem, name, version))
+
+    ranked = sorted(inside, key=lambda v: (cleared(v), _stable_key(ecosystem, v)), reverse=True)
+    for version in ranked:
+        if not cleared(version):
+            return None
+        if version in malware:
+            continue
+        found = _assess(ecosystem, name, version, groups, check)
+        # OSV's own answer may hold every advisory the ranges said it clears.
+        if not found["malware"] and len(found["held"]) < len(groups):
+            return version, found
+    return None
+
+
+def _candidate(ecosystem, version, groups, found, fix_range_, releases, now, passed=()):
+    """One named release as the report stores it. `clears` and `leaves` are the
+    reviewed version's serious advisories it clears and still has;
+    `own_advisories` the serious ones only it has, one id list per
+    vulnerability. `checked` says OSV was asked about it; `check` why not."""
+    cleared = [g for g in groups if g not in found["held"]]
+    published = releases.get(version)
+    age = _age_days(published, now) if published else None
+    major = _major(ecosystem, version)
+    return {
+        "version": version,
+        "published_at": published,
+        "age_days": age,
+        "settled": None if age is None else age >= FRESH_VERSION_DAYS,
+        "clears": sorted(i for g in cleared for i in g["ids"]),
+        "reviewed": all(g["reviewed"] for g in cleared),
+        "leaves": sorted(i for g in found["held"] for i in g["ids"]),
+        "own_advisories": [sorted(g["ids"]) for g in found["own"]],
+        "checked": found["how"] == "osv",
+        "check": found["how"],
+        "passed_over": list(passed),
+        "inside_range": range_admits(ecosystem, fix_range_, version),
+        "major_upgrade": major is not None and major_upgrade(ecosystem, fix_range_.get("line"), version),
+    }
+
+
+def _line_notice(ecosystem, fix_range_, every, now, move=None):
+    """What the range's own line shows: its newest release, that release's age
+    and deprecation, whether a newer line released since, and how long after
+    that newest release the fix outside the range (`move`) came out."""
+    if not every:
+        return None
+    inside = [v for v in every if range_admits(ecosystem, fix_range_, v)]
+    if not inside:
+        return None
+    newest = max(inside, key=lambda v: _stable_key(ecosystem, v))
+    at = every[newest].get("at")
+    age = _age_days(at, now) if at else None
+    stamp = _parse_iso(at) if at else None
+    newer = any(
+        _stable_key(ecosystem, v) is not None and _stable_key(ecosystem, v) > _stable_key(ecosystem, newest)
+        and not range_admits(ecosystem, fix_range_, v) and stamp is not None
+        and (_parse_iso(info.get("at")) or stamp) > stamp
+        for v, info in every.items())
+    deprecated = bool(every[newest].get("deprecated"))
+    stale = age is not None and age > UNMAINTAINED_LINE_DAYS and newer
+    lag = None
+    fixed_at = _parse_iso(move.get("published_at")) if isinstance(move, dict) and move.get("published_at") else None
+    if fixed_at is not None and stamp is not None:
+        lag = (fixed_at - stamp).days
+    behind = lag is not None and lag > FIX_LAG_DAYS
+    return {
+        "kind": "unmaintained" if stale or deprecated or behind else "no fix in range",
+        "line": fix_range_.get("line"),
+        "newest": newest,
+        "newest_at": at,
+        "newest_age_days": age,
+        "newest_deprecated": deprecated,
+        "newer_line_since": newer,
+        "fix_lag_days": lag,
+    }
+
+
+def fix_evidence(ecosystem: str, name: str, version: str, advisories: list, releases, every=None,
+                 fix_range_=None, now=None, check=None, records=()) -> dict:
+    """{fixed_release, fix_choice, fix_range} for the reviewed `version`.
+
+    `fixed_release` is the LOWEST release inside `fix_range_` above the reviewed
+    version with nothing open (`_first_clean`), among `releases` (version ->
+    publish time, deprecated and fully yanked left out). Lowest, so a patch
+    release wins over a minor one.
+
+    When nothing inside the range is clean, `fixed_release` is None and
+    `fix_choice` records both paths for the developer: `stay`, the release
+    inside the range that clears the most (`_best_stay`), and `move`, the
+    lowest clean release above the range, with the line `notice`. Every named
+    release is assessed the same way (`_assess`).
+
+    No call at all when the reviewed version has no serious advisory. With no
+    release list (`releases` None: an oversized packument) nothing is named:
+    each advisory still says where it is fixed."""
+    out = {"fixed_release": None, "fix_choice": None, "fix_range": fix_range_}
+    groups = _known(_serious_groups(advisories), ecosystem, name, version)
+    key = _stable_key(ecosystem, version)
+    if not groups or key is None or fix_range_ is None or releases is None:
+        return out
+    now = now or _utcnow()
+    check = check or _Checker(ecosystem, name)
+    if hasattr(check, "learned"):
+        # The reviewed version's own records, every alias of them: what they say of a
+        # release stands when OSV cannot be asked about it.
+        check.learned += [r for r in records or () if isinstance(r, dict)]
+    passed = []
+    above = sorted((v for v in releases if (_stable_key(ecosystem, v) or ()) > key),
+                   key=lambda v: _stable_key(ecosystem, v))
+    inside = [v for v in above if range_admits(ecosystem, fix_range_, v)]
+    outside = [v for v in above if v not in inside]
+
+    def named(pair, passed_over=()):
+        return (_candidate(ecosystem, pair[0], groups, pair[1], fix_range_, releases, now, passed_over)
+                if pair else None)
+
+    found = _first_clean(ecosystem, name, inside, groups, check, passed)
+    if found is not None:
+        out["fixed_release"] = named(found, passed)
+        return out
+    # The move is assessed first: it is the one that can clear everything.
+    beyond = []
+    move = named(_first_clean(ecosystem, name, outside, groups, check, beyond), beyond)
+    stay = named(_best_stay(ecosystem, name, inside, groups, check, passed + beyond))
+    if stay is not None and stay["checked"] and not (stay["leaves"] or stay["own_advisories"]):
+        # A release inside the range with nothing open is the fix, however it was found.
+        out["fixed_release"] = dict(stay, passed_over=list(passed))
+        return out
+    if stay is None and move is None:
+        return out
+    out["fix_choice"] = {"stay": stay, "move": move,
+                         "notice": _line_notice(ecosystem, fix_range_, every, now, move)}
+    return out
+
+
+def _reaged(record, now):
+    if not isinstance(record, dict) or not record.get("published_at"):
+        return record
+    age = _age_days(record["published_at"], now)
+    return dict(record, age_days=age, settled=None if age is None else age >= FRESH_VERSION_DAYS)
+
+
+def reuse_fix_evidence(prior, advisories: list, now=None, releases=None):
+    """The stored fix fields of a report, ages brought up to date, when the
+    reviewed version's serious advisories and their fixes are the ones they
+    were computed for, OSV was asked about every release they name, and each
+    is still in the live release list (`releases`, when the refresh has one);
+    otherwise None, and the fix is looked for again. The approve-time refresh
+    then names what the denial named, with no extra call."""
+    if not isinstance(prior, dict) or not isinstance(prior.get("fix_range"), dict):
+        return None
+    def serious(found):
+        return {(a.get("id"), a.get("fixed"), a.get("fixed_after")) for a in found or ()
+                if isinstance(a, dict) and a.get("serious")}
+    if serious(prior.get("advisories")) != serious(advisories):
+        return None
+    choice = prior.get("fix_choice")
+    named = [prior.get("fixed_release"), *((choice.get("stay"), choice.get("move")) if isinstance(choice, dict)
+                                           else ())]
+    if any(isinstance(c, dict) and c.get("checked") is not True for c in named):
+        return None  # OSV was not asked then: ask now
+    if releases is not None and any(isinstance(c, dict) and c.get("version") not in releases for c in named):
+        return None  # a named release is no longer live (deprecated, yanked, removed)
+    now = now or _utcnow()
+    if isinstance(choice, dict):
+        choice = dict(choice, stay=_reaged(choice.get("stay"), now), move=_reaged(choice.get("move"), now))
+    return {"fixed_release": _reaged(prior.get("fixed_release"), now),
+            "fix_choice": choice if isinstance(choice, dict) else None,
+            "fix_range": prior["fix_range"]}
+
+
+def public_advisories(advisories: list) -> list:
+    """The advisories as the report stores them (the deciding records dropped)."""
+    return [{k: v for k, v in a.items() if not k.startswith("_")} for a in advisories]
 
 
 def query_osv_batch(ecosystem: str, pairs) -> dict:
@@ -2804,7 +3636,7 @@ def reviewed_python_source(report: dict) -> str | None:
 
 
 def gather(request, root=None, project=None, python=_FROM_PROJECT, environments=(),
-           python_source=None, uv_project=False) -> dict:
+           python_source=None, uv_project=False, range_override=None, prior_evidence=None) -> dict:
     """The whole review in one pass: registry, then OSV, for one request.
 
     Returns the evidence the report carries -- `version`, `mandatory`,
@@ -2832,6 +3664,13 @@ def gather(request, root=None, project=None, python=_FROM_PROJECT, environments=
     (`path_python`). The report records the interpreter and its source in
     `target_python` and `target_python_source`; with neither probe answering,
     the Python stays unknown.
+
+    The fix of a serious advisory is looked for inside the range the project
+    declares for the package (`fix_range`, read from `project`, else `root`).
+    The approve-time refresh passes the stored report's `evidence` as
+    `prior_evidence` and its range as `range_override`: the fix it named is
+    kept while the advisories are the same, so the prompt names what the
+    denial named, with no extra call.
     """
     mandatory = {
         "registry": {"ok": False},
@@ -2857,6 +3696,10 @@ def gather(request, root=None, project=None, python=_FROM_PROJECT, environments=
         "distribution": None,
         "npm_weekly_downloads": None,
         "known_vulnerabilities": [],
+        "advisories": [],
+        "fixed_release": None,
+        "fix_choice": None,
+        "fix_range": None,
         "cooldown": None,
         "cooldown_unavailable": None,
         "settled_release": None,
@@ -2871,7 +3714,8 @@ def gather(request, root=None, project=None, python=_FROM_PROJECT, environments=
     version = None
     try:
         if request.ecosystem == "npm":
-            version, found, provenance, risk, repository, continuity, history = _vet_npm(request, mandatory)
+            version, found, provenance, risk, repository, continuity, history, releases, every = \
+                _vet_npm(request, mandatory)
             pypi_extra = None
         else:
             assume = None
@@ -2891,15 +3735,36 @@ def gather(request, root=None, project=None, python=_FROM_PROJECT, environments=
             version, found, provenance, risk, pypi_extra = _vet_pypi(request, mandatory, python,
                                                                      python_source, assume)
             repository = pypi_extra["repository"]
+            releases, every = pypi_extra["releases"], pypi_extra["every"]
             history = True
         evidence.update(found)
         risk_signals.extend(risk)
         risk_signals.extend(_metadata_signals(evidence, provenance))
         osv_name = request.display_name if request.ecosystem == "npm" else request.name
-        ids, details = _query_osv(request.ecosystem, osv_name, version)
+        records = _osv_records(request.ecosystem, osv_name, version)
+        ids, details = _osv_ids(records)
         malware_ids = [i for i in ids if i.startswith("MAL-")]
         mandatory["osv"] = {"ok": True, "ids": ids, "malware_ids": malware_ids}
         evidence["known_vulnerabilities"] = [d for d in details if not d["id"].startswith("MAL-")]
+        # Evidence, never a verdict: the tier still reads every OSV id below.
+        try:
+            advisories = osv_advisories(request.ecosystem, osv_name, version, records)
+            evidence["advisories"] = public_advisories(advisories)
+            reused = reuse_fix_evidence(prior_evidence, evidence["advisories"], releases=releases)
+            if reused is None and prior_evidence is not None and not isinstance(range_override, dict):
+                # A refresh of a review stored without a range (written before the
+                # field): the project is not read here, so no fix is named.
+                reused = {"fixed_release": None, "fix_choice": None, "fix_range": None}
+            if reused is None:
+                if not isinstance(range_override, dict):
+                    directory = project if project is not None else root
+                    range_override = fix_range(request.ecosystem, osv_name, version, directory, root)
+                reused = fix_evidence(request.ecosystem, osv_name, version, advisories, releases, every,
+                                      range_override, records=records)
+            evidence.update(reused)
+        except _SHAPE_ERRORS:
+            evidence["advisories"] = []
+            evidence.update(fixed_release=None, fix_choice=None, fix_range=None)
         if malware_ids:
             hard_findings.append(f"OSV malware record(s) for exact version: {', '.join(malware_ids)}")
         elif evidence["known_vulnerabilities"]:

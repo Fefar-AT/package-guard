@@ -568,6 +568,40 @@ def npm_locked_tree(directory) -> list:
     return tree
 
 
+_NPM_NEEDS_FIELDS = ("dependencies", "optionalDependencies", "peerDependencies", "devDependencies")
+
+
+def npm_root_only(directory, names) -> set:
+    """The (name, version) pairs of package-lock.json's top-level entries for `names` that
+    only the root needs: no other entry (a package or a workspace member) lists the name in
+    a dependency field, and no nested copy exists. An install that names a new version of
+    such a package leaves the old one off disk. Empty without a v2/v3 lock."""
+    lock = Path(directory) / "package-lock.json"
+    wanted = {name.lower() for name in names}
+    if not wanted or not lock.is_file():
+        return set()
+    packages = _load_json(lock).get("packages")
+    if not isinstance(packages, dict):
+        return set()
+    needed, top = set(), {}
+    for key, entry in packages.items():
+        if not key or not isinstance(entry, dict):
+            continue
+        for field in _NPM_NEEDS_FIELDS:
+            block = entry.get(field)
+            if isinstance(block, dict):
+                needed.update(str(name).lower() for name in block)
+        name = key.rsplit("node_modules/", 1)[1].lower() if "node_modules/" in key else ""
+        if name not in wanted:
+            continue
+        version = entry.get("version")
+        if key.lower() == "node_modules/" + name and isinstance(version, str) and _EXACT.match(version):
+            top[name] = (key[len("node_modules/"):], version)
+        else:
+            needed.add(name)  # a nested copy, or a top-level entry with no exact version
+    return {pair for name, pair in top.items() if name not in needed}
+
+
 # ---------------------------------------------------------------------------
 # pnpm, Bun and Yarn
 #

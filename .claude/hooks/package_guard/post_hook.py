@@ -176,9 +176,19 @@ def evaluate(event: dict, root) -> dict | None:
     finally:
         store.clear_inflight(root, event.get("tool_use_id"))
     notice = disk_guard.render_notices(seen["result"].notices) if "result" in seen else ""
+    # The seed is normally taken before the first command (PreToolUse); when that scan
+    # failed soft, this one seeds, and the notice about what was already installed is the
+    # same.
+    message, context = (disk_guard.render_preexisting(seen["result"].preexisting)
+                        if "result" in seen else ("", ""))
+    notice = "\n".join(part for part in (notice, message) if part)
     if notice:
         decision = decision if decision is not None else {}
         decision["systemMessage"] = notice
+    if context:
+        out = decision.setdefault("hookSpecificOutput", {"hookEventName": "PostToolUse"})
+        out["additionalContext"] = "\n\n".join(
+            part for part in (context, out.get("additionalContext")) if part)
     return decision
 
 

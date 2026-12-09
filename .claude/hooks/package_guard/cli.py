@@ -118,14 +118,18 @@ def _refresh(reports) -> dict:
         identity = report["resolved_identity"]
         request = pg_manifest.as_request(
             identity["name"], identity["version"], "(show refresh)", identity["ecosystem"])
+        # The range and fix the review named, as the approve prompt's refresh
+        # passes them: unchanged advisories reuse them with no OSV call.
+        evidence = report.get("evidence") or {}
+        fix = {"range_override": evidence.get("fix_range"), "prior_evidence": evidence}
         if identity["ecosystem"] != "pypi":
-            return vetting.gather(request)
+            return vetting.gather(request, **fix)
         # The interpreter the review judged the wheels against, and where it
         # came from, as the approve prompt's refresh does.
         source = vetting.reviewed_python_source(report)
         if source:
-            return vetting.gather(request, python=vetting.reviewed_python(report), python_source=source)
-        return vetting.gather(request, python=vetting.reviewed_python(report))
+            return vetting.gather(request, python=vetting.reviewed_python(report), python_source=source, **fix)
+        return vetting.gather(request, python=vetting.reviewed_python(report), **fix)
 
     pool = futures.ThreadPoolExecutor(max_workers=min(_SHOW_WORKERS, len(reports)))
     submitted = {report["review_id"]: pool.submit(fetch, report) for report in reports}
@@ -179,6 +183,10 @@ def _evidence_lines(report: dict) -> list:
         f"{', '.join(osv.get('ids') or []) or 'no matching record was returned'}",
         f"Repository: {evidence.get('repository_url') or 'none listed'}",
     ]
+    # Every serious advisory and what fixes it, in the denial's own words: the
+    # prompt shows the worst few and sends the reader here for the rest.
+    import hook as pg_hook
+    lines[1:1] = [f"  {line}" for line in pg_hook.advisory_details(report, limit=50)]
     if identity.get("ecosystem") == "pypi":
         lines.append("Install-time code: " + (vetting.assumed_wheel(evidence) or {
             "wheel": "wheel (none)", "sdist-only": "sdist only (setup.py may run)",
@@ -518,6 +526,11 @@ def _print_catalog_status() -> None:
     days = info.get("days_left")
     if info["status"] == "unavailable":
         print(f"trust catalog: not readable ({info.get('reason')})")
+    elif info["status"] == "empty" and info.get("retired"):
+        print(f"trust catalog: none in use — {info.get('source')} is the list the guard shipped "
+              "until v1.12.8, which is retired and not read; delete it or replace it with your own")
+    elif info["status"] == "empty":
+        print("trust catalog: none in use (no identities listed)")
     elif info["status"] == "expired" or (isinstance(days, int) and days <= 0):
         print(f"trust catalog {version}: EXPIRED — established shortcuts are off; "
               "refresh or retire trusted-packages.json")

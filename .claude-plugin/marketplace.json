@@ -9,7 +9,7 @@
       "name": "package-guard",
       "source": "./plugin",
       "description": "Gates every package install behind human approval.",
-      "version": "1.12.8",
+      "version": "1.12.9",
       "author": {
         "name": "Fefar-AT"
       }

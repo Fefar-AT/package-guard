@@ -123,6 +123,10 @@ class Result(NamedTuple):
     # Machine-global entries this run absorbed without a finding because nothing in this
     # project could have written them: reported to the human only.
     notices: tuple = ()
+    # Only on the seeding run: the project's own installed packages (node_modules, a
+    # virtual environment) that no approval covers. They were installed before the guard
+    # watched this project and stay out of the finding set, so the person is told once.
+    preexisting: tuple = ()
 
 
 # ---------------------------------------------------------------------------
@@ -820,6 +824,7 @@ def reconcile(root, project_root=None, detected_by: str = "PostToolUse",
         scopes=scopes,
         installed=tuple(packages),
         notices=notices,
+        preexisting=preexisting_unchecked(root, packages) if seeding else (),
     )
 
 
@@ -871,6 +876,57 @@ def _notice_path(package) -> str:
         if "node_modules" in parts and parts.index("node_modules") > 0:
             return str(Path(*parts[:parts.index("node_modules")]))
     return package.path
+
+
+def preexisting_unchecked(root, packages) -> tuple:
+    """The project's own installed packages that no approval covers, one per identity.
+    A shared cache holds other projects' packages, so it is left out."""
+    seen, kept = set(), []
+    for package in packages:
+        key = _identity_key(package.identity)
+        if package.source in MACHINE_GLOBAL or key in seen:
+            continue
+        seen.add(key)
+        try:
+            if store.is_vetted(root, package.identity):
+                continue
+        except store.StoreError:
+            pass  # an unreadable approved set covers nothing
+        kept.append(package)
+    return tuple(kept)
+
+
+def preexisting_summary(packages) -> str:
+    """`36 packages (@emotion/react, vite, zod and 33 more)`, or "" for none."""
+    names = sorted({package.name for package in packages})
+    if not names:
+        return ""
+    shown = ", ".join(names[:3])
+    if len(names) > 3:
+        shown += f" and {len(names) - 3} more"
+    return f"{len(names)} package{'s' if len(names) != 1 else ''} ({shown})"
+
+
+def render_preexisting(packages) -> tuple:
+    """(line for the person, line for Claude) about packages that were installed before the
+    guard watched this project, or ("", "") for none. No scan and no advisory lookup: the
+    line only says they were not checked and how a review is opened."""
+    summary = preexisting_summary(packages)
+    if not summary:
+        return "", ""
+    one = len({package.name for package in packages}) == 1
+    message = (
+        f"Package Guard: {summary} {'was' if one else 'were'} already installed in this project "
+        f"before Package Guard watched it. {'It was' if one else 'They were'} not checked. To "
+        "have them reviewed, ask Claude to run the project's install command (npm ci, uv sync, "
+        "pip install -r requirements.txt).")
+    context = (
+        f"Package Guard: {summary} {'was' if one else 'were'} installed in this project before "
+        "Package Guard watched it, and Package Guard has not checked "
+        f"{'it' if one else 'them'}. Tell the user this in your reply, and do not say Package "
+        "Guard reviewed the installed packages. Running the project's install command (`npm ci`, "
+        "`uv sync`, `pip install -r requirements.txt`) opens their review; offer that.")
+    return message, context
 
 
 def render_notices(packages) -> str:

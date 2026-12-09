@@ -13,10 +13,11 @@ description: >-
 
 ## Per-user trust and project approval
 
-An identity catalog ships with the guard for established npm and PyPI packages.
-A user-owned replacement at `~/.config/package-guard/trusted-packages.json`
-is shared across that user's projects; it does not contain approved versions.
-The bundled catalog is used only when the user file is absent. Do not create,
+The guard ships no identity catalog entries: a package is judged on its own
+evidence. A user may keep their own catalog at
+`~/.config/package-guard/trusted-packages.json`, shared across that user's
+projects; it does not contain approved versions. A copy of the list the guard
+shipped until v1.12.8 is retired and not read. Do not create,
 edit, delete, or replace either catalog yourself to make an install pass.
 
 `user trust: TRUSTED IDENTITY` means the exact registry/name and canonical
@@ -82,6 +83,16 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
    approve them right away. The hook refuses approve for an unresolved id
    until the vetter's report is in, and accepts an established id without
    one.
+
+   **A version with serious advisories** (`advisory:` lines, then a `fixed
+   version:` or a `fix choice:` line) is the user's choice. Run the vetter
+   for it as for any unresolved id. After its report, tell the user what the
+   denial names: the fixed version inside the project's range, or the two
+   choices (stay inside the range, or move outside it, maybe a major
+   upgrade). Ask which version to use; do not choose one for them and do not
+   request another version before they answer. If a later review names a
+   different fixed version than the one the user agreed to, stop and ask
+   again.
 
 3. **Act on the subagent's verdicts.** Present them to the user concisely:
    one line per package — its `VERDICT`, confidence, every red-flag code and
@@ -201,8 +212,10 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
    blocked over packages you did not name:
    - every `npm install` (bare, `npm ci`, or naming a package) installs the
      `package.json` of its project — the nearest one at or above the working
-     directory, because npm walks up; so do `npm update`, `npm dedupe` and
-     `npm audit fix`, which re-resolve from the registry;
+     directory, because npm walks up. `npm update`, `npm dedupe` and
+     `npm audit fix` pick new versions while they run, so they are refused
+     unless they only write the lock: add `--package-lock-only
+     --ignore-scripts`, then run `npm ci --ignore-scripts`, which is reviewed;
    - `pip install -r <file>` (also `python -m pip`, `uv pip install`,
      `uv pip sync`) installs everything that file lists;
    - `uv sync` installs the locked project, and so does `uv run` in a project
@@ -337,8 +350,11 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
      see above). A fresh
      project with no dependencies may run its first add without a lock. Root
      `peerDependencies` must be in the lock (pnpm, Bun). It works both ways:
-     npm is refused in a project whose lock or `packageManager` belongs to
-     pnpm, Bun or Yarn. Use that project's manager.
+     npm is refused in a project that has no `package-lock.json` and whose
+     lock or `packageManager` belongs to pnpm, Bun or Yarn. Use that project's
+     manager. Where `package-lock.json` is present, use npm: it installs what
+     that lock lists, whatever other lock or pin sits beside it, and pnpm, Bun
+     and Yarn are the ones refused there.
    - Manager pin. The project's `packageManager` (`pnpm@X.Y.Z`, or `yarn@4.X.Y`
      with X at least 14) is reviewed once like a package (the npm packages
      `pnpm` and `@yarnpkg/cli-dist`) and checked on every pnpm and Yarn command.

@@ -390,6 +390,63 @@ Outside the project, the installer writes only the clone in
    Approve this exact version anyway? Rejecting installs nothing and declines nothing.
    ```
 
+   A version with a serious known vulnerability (HIGH or CRITICAL, or one
+   with no rating that has a fix, shown as `UNRATED`) gets one line per
+   vulnerability, the worst two first, and a line naming the version that
+   fixes them all. The text in quotes is the vulnerability report's own
+   summary:
+
+   ```
+     pypi:brotli@1.2.0
+       CRITICAL GHSA-9v8h-qqgm-4m35: "Brotli: Out-of-bounds write in the Brotli de…", fixed in 1.2.1
+       fixed version: brotli==1.2.1, published 2 days ago, inside 1.x; new
+   ```
+
+   The fixed version is the lowest release that clears them inside the
+   range your project already allows for the package (its line in
+   `package.json` or `pyproject.toml`; with none, or an exact version, the
+   same major version; for a package numbered by date, such as certifi,
+   any later release). The guard asks the vulnerability database about that
+   release too before naming it, and goes on to the next one when it has
+   serious problems of its own; a release listed as malware is never offered.
+   A problem whose record names only the last affected release reads
+   `fixed after 2.0.0`. After the version the line says `major upgrade`
+   when the fix is in a higher major version, `not checked` when the
+   database could not be asked about it, and `new` when it is under 7 days
+   old: if you ask Claude for it, it is reviewed on its own like any other
+   version. Less serious reports stay a count. When the package's release
+   list is too large to read, no fixed version is named; each line still
+   says where its problem is fixed.
+
+   When no release inside your range fixes them all, the guard does not pick
+   for you. It shows both ways:
+
+   ```
+       nothing inside ^14.1.0 clears these; line 14 looks unmaintained (last release 11 months ago)
+         stay: 14.2.35 clears 6, leaves 11
+         move: 15.5.28 clears all 17, outside your range; major upgrade
+   ```
+
+   The guard checks both releases against the vulnerability database the
+   same way it checks a fixed version; when the one to stay on has serious
+   problems of its own, they count in what it leaves. It says the line you are on looks unmaintained when its
+   last release is over a year old while a newer one has had releases, or
+   when the newer line shipped the fix more than three months after the old
+   line's last release; otherwise it says there is no fix in your range yet.
+   A date-numbered package such as certifi, whose first number is a year,
+   is never called a major upgrade. Claude runs its usual research on the
+   version first, then is told to ask you which version to use, not to
+   choose one itself, and to ask again if a later review names a different
+   version. The version you pick is reviewed on its own, like any other.
+   When only one release fixes the problems, for example because the version
+   you have is already the newest in your range, the guard says so instead
+   of offering two choices.
+
+   When one package has more to say than the prompt shows (Claude Code shows
+   10 lines), its vulnerability lines and their fix share one line, such as
+   `4 serious advisories; no fix in range: stay 14.2.35 or move 15.2.3
+   (major)`; `cli.py show` lists every one of them in full.
+
    The two kinds are never on one prompt. A package the vetter advises
    against, or whose name is one letter from a far more popular one, stays
    out of both: Claude tells you why and offers the alternative.
@@ -434,6 +491,7 @@ it is this project's to review, as before.
 | Claude will not edit `.claude/settings.json` or the guard's files | So Claude cannot switch the guard off | Edit them yourself |
 | An install whose `postinstall` runs a script file is refused | The guard cannot see what that file installs | Let Claude add `--ignore-scripts`, or run it yourself |
 | `uv add`, `uv sync` or `uv build` refuses a build backend range, such as `uv_build>=0.9,<0.10` | The build backend runs unreviewed unless it is pinned | Let Claude change that line to the exact version the message names. This is allowed and adds no dependency. An app created with `uv init --app --no-package` has no build backend |
+| `npm audit fix`, `npm update` or `npm dedupe` is refused | They pick new versions while they run, so those would be installed before anyone reviewed them | Let Claude add `--package-lock-only --ignore-scripts`, then run `npm ci --ignore-scripts`. Each changed version is reviewed before it is installed |
 | A version range in `package.json` or a requirements file is refused | The guard approves exact versions only | Pin with `npm install --package-lock-only --ignore-scripts`, `uv lock` or `uv pip compile`; the message names the command |
 | `uv` cannot create `.venv` on a mount that refuses symlinks | The filesystem, not the guard | Put the environment elsewhere: `UV_PROJECT_ENVIRONMENT=/absolute/path uv sync --locked`. The guard checks that environment like `.venv` |
 
@@ -466,7 +524,8 @@ only when package.json has that script and the word is not one of the manager's 
 commands; otherwise use `run`, and always for Bun (`bun build` is Bun's bundler, so
 use `bun run build`). Known gaps:
 `pnpm update`, `bun update` and `yarn up` can move a package within its existing
-range (as `npm update` does), Yarn's lock checksums cannot be compared with
+range (`npm update`, `npm dedupe` and `npm audit fix` are refused unless they only
+write the lock), Yarn's lock checksums cannot be compared with
 npm's integrity digests, and the
 cache layouts the disk check reads have not been verified against real
 managers.
@@ -1111,11 +1170,18 @@ changes a decision. Prefix each with
 terminal, and Claude cannot run them. See
 [Turning it off: modes](#turning-it-off-modes).
 
-**Shared trust catalog.** The guard ships a list of well-known package
-identities. To keep your own copy across projects, run the installer with
-`--init-user-trust`; it creates `~/.config/package-guard/trusted-packages.json`
-once and never overwrites it. A catalog match only saves research. Every
-version still needs your approval in each project.
+**Shared trust catalog.** The guard ships no list of trusted package names.
+Every package is checked on its own: its age, its downloads, its source
+repository and its known vulnerabilities. You may keep your own list at
+`~/.config/package-guard/trusted-packages.json`; the installer's
+`--init-user-trust` creates it empty, once, and never overwrites it. A match
+on your list only saves research. Every version still needs your approval in
+each project.
+
+Until v1.12.8 the guard shipped a list of 35 well-known packages. If you ran
+`--init-user-trust` back then, your file is a copy of it. The guard no longer
+reads that copy, and `audit` tells you so. You can delete the file. If you
+changed it, it is your own list and the guard still reads it.
 
 ---
 
@@ -1251,6 +1317,43 @@ commands confuse Claude and can let packages through the other one's path.
   review for the package, so Claude is reminded of it up to three times before
   it can finish. Declaring `trustedDependencies` (even `[]`) in `package.json`,
   or installing with `--ignore-scripts`, avoids the refusal.
+- **Packages installed before setup are not checked.** The guard checks a
+  package when it is installed. What was already in `node_modules` or a virtual
+  environment when you set the guard up was never checked, and it does not go
+  back to scan it. Setup and your first session say so once, with the count. To
+  have those packages reviewed, ask Claude to run the project's install command
+  (`npm ci`, `uv sync`, `pip install -r requirements.txt`).
+- **Many packages take several prompts.** Claude Code shows 10 lines of an
+  approval prompt, so the guard asks about a few packages at a time. An old
+  project with 36 dependencies took 18 prompts the first time. A teammate who
+  clones the project afterwards gets none.
+- **A deprecated version is marked NOT recommended, even when that is its only
+  flag.** All of ESLint 9 is deprecated, for example. npm installs a whole
+  `package.json` or nothing, so such a project needs you to approve that version
+  or move to the newer one.
+- **An old approval stays after an upgrade.** When you move a package to a
+  fixed version, the old version stays approved in `vetted.json`, and a later
+  install of the old version is not asked about again. Withdraw it with
+  `revoke` (see [Commands](#commands)) if you do not want that. `audit` lists
+  the known advisories of everything approved.
+- **The fix the guard names clears the serious advisories.** A newer version may
+  be needed to clear the moderate ones, and an advisory with no fixed version is
+  not listed as fixable. The vetter's report says what is still open.
+- **Some prompt notes are cautious to a fault.** A package whose name contains a
+  popular one (`@iconify/react`) can be labelled a possible typosquat while the
+  vetter recommends it. A package hosted outside GitHub can read "source
+  repository could not be confirmed". Read the vetter's summary above the
+  prompt.
+- **`npx` of a tool that is already installed opens a review.** `npx tsc` or
+  `npx eslint` is read as a request to fetch that name from the registry. Ask
+  Claude to use the project's script (`npm run lint`) or `npx --no-install`.
+- **A requirements file has no add command.** After you approve a new package in
+  a project that installs from `requirements.txt`, Claude installs it and asks
+  before it adds the line to the file. Say yes, or add the line yourself, so a
+  teammate's install includes it.
+- **Claude may avoid a new package to avoid a review.** Asked for a feature, it
+  can write its own code where a well-known library would be better. Name the
+  library you want.
 - **The evidence cannot prove a package is safe.** Approval means you accepted
   what the guard and the vetter found, not that the package is harmless.
 

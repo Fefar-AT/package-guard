@@ -4163,6 +4163,15 @@ def _pinned_alternative(alternative: str, report: dict | None) -> str:
     return f"an earlier version of {alternative}"
 
 
+def _names_reviewed_package(alternative: str, report: dict | None) -> bool:
+    """Whether a `npm:name` or `npm:name@version` reference is the reviewed package itself."""
+    identity = (report or {}).get("resolved_identity") or {}
+    ecosystem, _, name = alternative.partition(":")
+    if "@" in name[1:]:
+        name = name[:name.index("@", 1)]
+    return ecosystem == identity.get("ecosystem") and _same_package(ecosystem, name, identity.get("name"))
+
+
 def _render_verdict(verdict: dict, report: dict | None = None) -> list:
     """The suggestion line under a package that needs the human's decision.
 
@@ -4170,9 +4179,18 @@ def _render_verdict(verdict: dict, report: dict | None = None) -> list:
     alternative is rendered only when it is still one `npm:` or `pypi:`
     package reference, so free text from the vetter never reaches the prompt.
     The verdict itself is the prompt's kind, and its red flags and evidence
-    status are reasons (`_plain_reasons`)."""
+    status are reasons (`_plain_reasons`). The hook never adds a suggestion
+    the vetter did not make. When the vetter names another release of this
+    same package for a version with serious advisories, the line says "use
+    it" only of the checked fix, named exactly; otherwise it points at the
+    lines above (`_advised_suggestion`)."""
     alternative = verdict.get("alternative")
-    if isinstance(alternative, str) and transcript._PACKAGE_REF.fullmatch(alternative):
+    named = isinstance(alternative, str) and bool(transcript._PACKAGE_REF.fullmatch(alternative))
+    advice = _advice(report or {})
+    if named and advice and _names_reviewed_package(alternative, report):
+        # The vetter chose another release of this package: the hook says which one.
+        line = "Claude suggests: " + _advised_suggestion(report, advice, alternative)
+    elif named:
         line = f"Claude suggests: use {_pinned_alternative(alternative, report)} instead"
     else:
         line = ("Claude suggests: approve only if you need this exact package; "
@@ -4304,6 +4322,7 @@ class _Phrases:
     """The plain phrase for each key, read from one package's report."""
 
     def __init__(self, report: dict, signals: list, unmet: list):
+        self.report = report
         self.evidence = report.get("evidence") or {}
         optional = report.get("optional_checks") or {}
         reputation = optional.get("reputation")
@@ -4371,6 +4390,18 @@ class _Phrases:
         return f"not updated in {_plural(years, 'year')}"
 
     def vulns_phrase(self):
+        """One line per serious advisory and one naming the fix, when the
+        report parsed them; otherwise, and for an old report,
+        the count."""
+        advice = _advice(self.report)
+        if advice and self.report.get("_compact"):
+            return [_compact_line(advice)]
+        if advice:
+            # Both paths take three lines, so the advisories beside them take one and the count.
+            limit = 1 if advice["stay"] or advice["move"] else _ADVISORY_PROMPT_LINES
+            # The summary is the advisory author's text: in quotes, so it never reads as the guard's.
+            return (_advisory_lines(self.report, limit, _ADVISORY_PROMPT_CHARS, quote=True)
+                    + _prompt_fix_lines(self.report, advice))
         if self.vulns:
             return f"{_plural(self.vulns, 'known vulnerability report')} for this version"
         return "known vulnerability reports for this version"
@@ -4411,6 +4442,16 @@ def _plain_reasons(report: dict, verdict: dict | None = None, skip_fresh: bool =
         " ".join(str(u).split()) for u in (reputation or {}).get("unmet") or [] if u] \
         if isinstance(reputation, dict) else []
     phrases = _Phrases(report, signals, unmet)
+    # PyPI's own vulnerability list names the records OSV returned; once the
+    # advisories are parsed they are said once, below, not once per id.
+    parsed = evidence.get("advisories")
+    if isinstance(parsed, list) and parsed:
+        named = {i for a in parsed if isinstance(a, dict)
+                 for i in [a.get("id"), *(a.get("aliases") or []), *(a.get("same_as") or [])]
+                 if isinstance(i, str)}
+        signals = [s for s in signals
+                   if not (s.startswith("PyPI-reported vulnerability: ")
+                           and s.removeprefix("PyPI-reported vulnerability: ") in named)]
     entries = [("signal", _key_of(_SIGNAL_KEYS, s), s) for s in signals]
     entries += [("unmet", _key_of(_UNMET_KEYS, u), u) for u in unmet]
     if not established and not unmet:
@@ -4434,6 +4475,9 @@ def _plain_reasons(report: dict, verdict: dict | None = None, skip_fresh: bool =
         if (key == "fresh" and skip_fresh) or (key == "unknown" and history):
             continue
         phrase = phrases.phrase(key) if key not in (None, "unknown") else None
+        if isinstance(phrase, list):  # the advisories, one line each
+            out += [line for line in phrase if line not in out]
+            continue
         if phrase is None:
             phrase = _short_unmet(text) if source == "unmet" else text
             # An unmet criterion a signal above already states in full.
@@ -4500,15 +4544,19 @@ def _refresh_reports(reports, deadline=None) -> dict:
         identity = report["resolved_identity"]
         request = pg_manifest.as_request(
             identity["name"], identity["version"], "(approve-time refresh)", identity["ecosystem"])
+        # The range the review looked for a fix in, and what it named, so the
+        # prompt names what the denial named.
+        evidence = report.get("evidence") or {}
+        fix = {"range_override": evidence.get("fix_range"), "prior_evidence": evidence}
         if identity["ecosystem"] != "pypi":
-            return vetting.gather(request)
+            return vetting.gather(request, **fix)
         # The interpreter the review judged the wheels against, and where it
         # came from, so the prompt does not re-derive it from another
         # directory and still says when it was assumed.
         source = vetting.reviewed_python_source(report)
         if source:
-            return vetting.gather(request, python=vetting.reviewed_python(report), python_source=source)
-        return vetting.gather(request, python=vetting.reviewed_python(report))
+            return vetting.gather(request, python=vetting.reviewed_python(report), python_source=source, **fix)
+        return vetting.gather(request, python=vetting.reviewed_python(report), **fix)
 
     pool = futures.ThreadPoolExecutor(max_workers=min(_REVIEW_WORKERS, len(reports)))
     submitted = {report["review_id"]: pool.submit(refresh, report) for report in reports}
@@ -4693,6 +4741,10 @@ def _render_approval(reports, verdicts: dict | None = None) -> str:
     lines += ([""] if summary else []) + summary + [question]
     if len(lines) <= _PROMPT_LINES:
         return "\n".join(lines)
+    if any(_advice(r) and not r.get("_compact") for r in reports):
+        # Too tall: each package's advisories and their fix take one line, as the count
+        # they replace did, before anything is split (`_prompt_too_tall`).
+        return _render_approval([dict(r, _compact=True) if _advice(r) else r for r in reports], verdicts)
     # Too tall to be shown whole: the names with nothing to say beside them share lines,
     # and the blank line goes.
     lines, names = list(header), []
@@ -5500,7 +5552,13 @@ def _npm_project_problem(directory):
     its package.json pin names pnpm, Bun or Yarn. npm would write package-lock.json
     beside that lock and install a tree resolved from the manifest, which nobody reviewed.
     The reverse (pnpm, Bun or Yarn beside package-lock.json) is `_pm_project_problem`."""
-    present = {k: v for k, v in _lock_files(directory).items() if k != "npm"}
+    locks = _lock_files(directory)
+    if "npm" in locks:
+        # package-lock.json is already here: npm installs exactly what it lists, which is
+        # what the gate reads and reviews, and writes no second lock. Another manager's
+        # lock or pin beside it changes nothing npm does.
+        return None
+    present = locks
     owner = None
     if present:
         kind, files = next(iter(sorted(present.items())))
@@ -5681,14 +5739,29 @@ def _check_transitives(targets, root) -> tuple:
     import hashlib
     notes = []
     calls = 0
+    locks = {}  # one check per lock: two segments on one project are two scopes on one lock
     for scope, directory in targets:
         try:
             tree = _locked_tree(scope, directory)
+            # The root's old version of a package this segment names at a new one, when
+            # nothing else in the lock needs it: the install removes it. It is
+            # still queried, so the cached result stays whole for this lock; only its
+            # findings are not held against this command, and only when every segment on
+            # the lock replaces it.
+            spared = ({f"{name}@{version}" for name, version
+                       in pg_manifest.npm_root_only(directory, scope.replaces)}
+                      if scope.kind == "npm" and scope.replaces else set())
         except (pg_manifest.ManifestError, lock_errors.LockReadError) as exc:
             return _decision("deny", f"PACKAGE_GUARD_ERROR: the lock for {scope.kind} could not be "
                                      f"read ({exc}). Nothing was installed."), notes
         if tree is None:
             continue
+        key = os.path.realpath(tree[2])
+        if key in locks:
+            locks[key][3] &= spared
+        else:
+            locks[key] = [scope, directory, tree, spared]
+    for scope, directory, tree, spared in locks.values():
         ecosystem, pairs, lock = tree
         if not pairs:
             if scope.kind in pg_parser.PM_KINDS and _declares_dependencies(directory, scope.kind):
@@ -5741,8 +5814,9 @@ def _check_transitives(targets, root) -> tuple:
                       "packages": len(candidates), "advisories": advisories}
             if digest:
                 store.record_transitive_check(root, digest, result)
-        malware = {pkg: [i for i in ids if i.startswith("MAL-")]
-                   for pkg, ids in (result.get("advisories") or {}).items()}
+        found = {pkg: ids for pkg, ids in (result.get("advisories") or {}).items()
+                 if pkg not in spared}
+        malware = {pkg: [i for i in ids if i.startswith("MAL-")] for pkg, ids in found.items()}
         malware = {pkg: ids for pkg, ids in malware.items() if ids}
         if malware:
             lines = [f"  {pkg}: {', '.join(ids)}" for pkg, ids in sorted(malware.items())]
@@ -5753,7 +5827,7 @@ def _check_transitives(targets, root) -> tuple:
                 + "\nNothing was installed. This is a transitive dependency: tell the user, and "
                 "find which direct dependency pulls it in before changing anything.",
             ), notes
-        others = {pkg: ids for pkg, ids in (result.get("advisories") or {}).items()
+        others = {pkg: ids for pkg, ids in found.items()
                   if any(not i.startswith("MAL-") for i in ids)}
         note = (f"{lock.name}: {result.get('packages', len(candidates))} transitive packages checked "
                 f"against OSV ({'cached' if result is cached else 'live'})")
@@ -5773,7 +5847,13 @@ def _label_key(label: str):
     return ecosystem, name
 
 
-def _audit_vetted(root, relevant=None) -> tuple:
+def _label_version(label: str) -> str:
+    """`npm:@scope/x@1.0.0` -> "1.0.0"."""
+    rest = label.partition(":")[2]
+    return rest[1:].rpartition("@")[2] if "@" in rest[1:] else ""
+
+
+def _audit_vetted(root, relevant=None, versions=None) -> tuple:
     """(denial or None, notes) for the approved set itself.
 
     Runs on the allow path, beside _check_transitives. The approved lookup
@@ -5861,10 +5941,16 @@ def _audit_vetted(root, relevant=None) -> tuple:
     # Advisories on approved packages this command does not touch, relayed on
     # every allow, would teach the reader to skip the line that matters. They
     # become a count and a command; malware above still denies regardless.
+    # `versions` maps a package this command installs to the versions it installs. An
+    # approval of another version of the same package (the one an upgrade replaced) is not
+    # what lands, so its advisories are counted with the rest, not listed.
     unrelated = {}
     if relevant is not None:
+        installs = versions or {}
         unrelated = {label: ids for label, ids in others.items()
-                     if _label_key(label) not in relevant}
+                     if _label_key(label) not in relevant
+                     or (installs.get(_label_key(label))
+                         and _label_version(label) not in installs[_label_key(label)])}
         others = {label: ids for label, ids in others.items() if label not in unrelated}
     if unrelated:
         note += (f"; {len(unrelated)} other approved package{'s' if len(unrelated) != 1 else ''} "
@@ -5901,6 +5987,7 @@ def _render_review_required(reports, root, deferred: int = 0) -> str:
               + (f"{len(reports)} packages need" if len(reports) != 1 else "1 package needs")
               + " the user's approval before installing. Nothing was installed."]
     established, unresolved = [], []
+    spent = [0]  # characters of advisory text so far (`_denial_advisories`)
     for report in reports:
         identity = report["resolved_identity"]
         tier = "established" if vetting.is_established(report) else "unresolved"
@@ -5910,6 +5997,7 @@ def _render_review_required(reports, root, deferred: int = 0) -> str:
             f"package: {_label(identity)}",
             "reason: Exact version is not vetted for this project.",
             *_cooldown_note(report),
+            *_denial_advisories(report, spent),
             f"reputation: {tier}",
         ]
         if (report.get("request") or {}).get("operation") == "manager-pin":
@@ -5919,6 +6007,8 @@ def _render_review_required(reports, root, deferred: int = 0) -> str:
                 "it does not install it anywhere in the project.")
         if report.get("retry_command"):
             blocks.append(f"retry: {report['retry_command']}")
+    if any(_advice(report) for report in reports):
+        blocks.append(_ASK_USER)  # once, for every package above with advisory lines
     unresolved_ids = " ".join(r["review_id"] for r in unresolved)
     established_ids = " ".join(r["review_id"] for r in established)
     blocks += [
@@ -6159,18 +6249,496 @@ def _render_pin_approved(approved, heading: bool) -> str:
 
 
 def _cooldown_note(report) -> list:
-    """Say which release was passed over, and how to ask for it."""
+    """Say which release was passed over, and how to ask for it. When the
+    reviewed release has serious advisories it is not the one to install, and
+    the note says so."""
     cooldown = (report.get("evidence") or {}).get("cooldown")
     if not isinstance(cooldown, dict):
         return []
     identity = report["resolved_identity"]
+    advice = (f"Install {cooldown['chosen']} unless the user needs {cooldown['latest']}; to review "
+              f"{cooldown['latest']} instead, name that exact version.")
+    if _advice(report):
+        advice = (f"{cooldown['chosen']} has the serious known advisories below; what fixes them "
+                  "is said after them.")
     return [
         f"note: {identity['name']} {cooldown['latest']} is the latest release but is "
         f"{cooldown['latest_age_days']} day(s) old with no provenance attestation, so this review "
         f"is for {cooldown['chosen']}, the newest release at least {cooldown['min_age_days']} days "
-        f"old. Install {cooldown['chosen']} unless the user needs {cooldown['latest']}; to review "
-        f"{cooldown['latest']} instead, name that exact version.",
+        f"old. {advice}",
     ]
+
+
+# The serious advisories of a reviewed version and the release that fixes them.
+# A summary is the advisory author's text: untrusted, so it is
+# re-cleaned here (`vetting.plain_text`), cut short, and quoted in the denial.
+# The prompt has `_PROMPT_LINES` lines for everything, so it shows the worst
+# few and a count; the denial shows a few more, and `cli.py show` all of them.
+_ADVISORY_PROMPT_LINES = 2
+_ADVISORY_PROMPT_CHARS = 45
+_ADVISORY_DENIAL_LINES = 5
+_SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "unknown": 2, "MODERATE": 3, "LOW": 4}
+
+
+def _advisory_groups(report) -> tuple:
+    """(serious advisories, one per vulnerability, worst first; the number of
+    other vulnerabilities). A record that names another of the same answer
+    (`same_as`) is the same vulnerability and is shown once, as its GitHub
+    record where there is one. ([], 0) for a report without `advisories`."""
+    advisories = (report.get("evidence") or {}).get("advisories")
+    if not isinstance(advisories, list):
+        return [], 0
+    valid = [a for a in advisories if isinstance(a, dict) and isinstance(a.get("id"), str)
+             and vetting._ADVISORY_ID.fullmatch(a["id"])
+             and a.get("severity") in _SEVERITY_ORDER]
+    valid.sort(key=lambda a: (a.get("serious") is not True, _SEVERITY_ORDER[a["severity"]],
+                              not a["id"].startswith("GHSA-"), a["id"]))
+    seen, serious, others = set(), [], 0
+    for advisory in valid:
+        if advisory["id"] in seen:
+            continue
+        seen.add(advisory["id"])
+        seen.update(i for i in advisory.get("same_as") or [] if isinstance(i, str))
+        if advisory.get("serious") is True:
+            serious.append(advisory)
+        else:
+            others += 1
+    return serious, others
+
+
+def _advisory_text(advisory, chars: int, quote: bool) -> str:
+    severity = advisory["severity"] if advisory["severity"] != "unknown" else "UNRATED"
+    text = f"{severity} {advisory['id']}"
+    summary = vetting.plain_text(advisory.get("summary"), chars)
+    if summary and quote:
+        # The summary's own double quotes become single ones: never quotes inside quotes.
+        summary = summary.replace('"', "'")
+    if summary:
+        text += f': "{summary}"' if quote else f": {summary}"
+    fixed = advisory.get("fixed")
+    if isinstance(fixed, str) and _VERSION_TEXT.fullmatch(fixed):
+        return text + f", fixed in {fixed}"
+    after = advisory.get("fixed_after")
+    if isinstance(after, str) and _VERSION_TEXT.fullmatch(after):
+        return text + f", fixed after {after}"
+    return text + ", no fix listed"
+
+
+def _advisory_lines(report, limit: int, chars: int, quote: bool = False) -> list:
+    """The worst `limit` serious advisories, one line each, then one line for
+    the rest; [] when the report names none."""
+    serious, others = _advisory_groups(report)
+    if not serious:
+        return []
+    lines = [_advisory_text(a, chars, quote) for a in serious[:limit]]
+    more = len(serious) - limit
+    if more > 0:
+        lines.append(f"and {more} more serious advisor{'y' if more == 1 else 'ies'}"
+                     + (f", and {_plural(others, 'other known vulnerability report')}" if others else ""))
+    elif others:
+        lines.append(f"{_plural(others, 'other known vulnerability report')} for this version")
+    return lines
+
+
+def _candidate_ok(candidate) -> bool:
+    return isinstance(candidate, dict) and isinstance(candidate.get("version"), str) \
+        and bool(_VERSION_TEXT.fullmatch(candidate["version"]))
+
+
+_RANGE_TEXT = vetting.RANGE_TEXT
+
+
+def _fix_range(report) -> tuple:
+    """(range as the user reads it, where it came from, line number) or (None, None, None)."""
+    found = (report.get("evidence") or {}).get("fix_range")
+    if not isinstance(found, dict):
+        return None, None, None
+    spec, source, line = found.get("spec"), found.get("source"), found.get("line")
+    if not isinstance(spec, str) or not _RANGE_TEXT.fullmatch(spec) or not _is_count(line) \
+            or source not in ("package.json", "pyproject.toml", vetting.MAJOR_LINE, vetting.LATER_RELEASES):
+        return None, None, None
+    return " ".join(spec.split()), source, line
+
+
+def _advice(report) -> dict | None:
+    """The one reading of a report's fix evidence that every line is built from,
+    or None when the report names no serious advisory.
+
+    `{serious, others, range, source, line, fixed, stay, move, notice}`:
+    `fixed` is the release inside the range with nothing open; `stay` and
+    `move` are named only without it. A release or a range that does not read
+    back as plain text is left out, so nothing below prints it."""
+    serious, others = _advisory_groups(report)
+    if not serious:
+        return None
+    evidence = report.get("evidence") or {}
+    rng, source, line = _fix_range(report)
+    fixed = evidence.get("fixed_release") if rng is not None else None
+    fixed = fixed if _candidate_ok(fixed) else None
+    choice = evidence.get("fix_choice") if rng is not None and fixed is None else None
+    choice = choice if isinstance(choice, dict) else {}
+    stay = choice.get("stay") if _candidate_ok(choice.get("stay")) else None
+    move = choice.get("move") if _candidate_ok(choice.get("move")) else None
+    notice = choice.get("notice") if (stay or move) and isinstance(choice.get("notice"), dict) else {}
+    return {"serious": serious, "others": others, "range": rng, "source": source, "line": line,
+            "fixed": fixed, "stay": stay, "move": move, "notice": notice}
+
+
+def _counts(advice, candidate) -> tuple:
+    """(cleared, left, own): the serious vulnerabilities of the reviewed version
+    this release clears and still has, counted once per vulnerability as the
+    advisory lines count them, and the serious ones only it has."""
+    clears = {i for i in candidate.get("clears") or [] if isinstance(i, str)}
+    cleared = sum(1 for a in advice["serious"]
+                  if a["id"] in clears or any(i in clears for i in a.get("same_as") or []))
+    own = candidate.get("own_advisories")
+    own = sum(1 for group in own if isinstance(group, list)) if isinstance(own, list) else 0
+    return cleared, len(advice["serious"]) - cleared, own
+
+
+_CHECK_WHY = {"call cap": "the review's checks were used up", "deadline": "no time was left",
+              "provider failed": "OSV did not answer", "not checked": "not asked"}
+
+
+def _tags(candidate, long: bool = False) -> list:
+    """What a named release carries besides its version: a major upgrade, not
+    checked against OSV, new. The only place these are decided, so the
+    prompt, the denial and the suggestion always say the same of one release."""
+    tags = []
+    if candidate.get("major_upgrade") is True:
+        tags.append("a major upgrade" if long else "major upgrade")
+    if candidate.get("checked") is not True:
+        why = _CHECK_WHY.get(candidate.get("check"), "not asked")
+        tags.append(f"not checked against OSV ({why})" if long else "not checked")
+    if candidate.get("settled") is False:
+        tags.append("new, so it gets its own review" if long else "new")
+    return tags
+
+
+def _fix_spec(report, version: str) -> str:
+    """The exact spec that asks for `version`, as a retry names it."""
+    identity = report.get("resolved_identity") or {}
+    name = identity.get("name") or ""
+    return f"{name}=={version}" if identity.get("ecosystem") == "pypi" else f"{name}@{version}"
+
+
+def _range_origin(report, source: str) -> str:
+    identity = report.get("resolved_identity") or {}
+    version = identity.get("version") or "this version"
+    # Only this file is read (a range in requirements.txt or setup.cfg is not seen), and a
+    # range in it that does not cover this version or is not plain range syntax is not used.
+    manifest = "pyproject.toml" if identity.get("ecosystem") == "pypi" else "package.json"
+    if source == vetting.MAJOR_LINE:
+        return f"the major line of {version}; no usable range for it in {manifest}"
+    if source == vetting.LATER_RELEASES:
+        return f"any later release of this date-versioned package; no usable range for it in {manifest}"
+    return f"the range {source} declares"
+
+
+def _outside_text(advice) -> str:
+    """`outside your range` when the project declares one, else `outside 0.x`."""
+    if advice["source"] in ("package.json", "pyproject.toml"):
+        return "outside your range"
+    return f"outside {advice['range']}"
+
+
+def _serious_advisories(count: int) -> str:
+    return f"{count:,} serious advisor{'y' if count == 1 else 'ies'}"
+
+
+def _clears_text(cleared: int, total: int) -> str:
+    return f"clears all {total}" if cleared == total else f"clears {cleared} of {total}"
+
+
+def _age_text(candidate) -> str:
+    age = candidate.get("age_days")
+    return f"published {_ago(age)}" if _is_count(age) else "age unknown"
+
+
+def _date(stamp) -> str:
+    return stamp[:10] if isinstance(stamp, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}.*", stamp) else "an unknown date"
+
+
+def _passed_text(candidate) -> str:
+    passed = []
+    for entry in candidate.get("passed_over") or []:
+        version = entry.get("version") if isinstance(entry, dict) else None
+        ids = [i for i in entry.get("advisories") or [] if isinstance(i, str)] if isinstance(entry, dict) else []
+        if isinstance(version, str) and _VERSION_TEXT.fullmatch(version):
+            passed.append(f"{version} (listed as malware)" if any(i.startswith("MAL-") for i in ids)
+                          else f"{version} ({_plural(len(ids), 'advisory id')} still open)")
+    return ", ".join(passed[:3])
+
+
+def _check_text(advice, candidate) -> str:
+    """Whether OSV was asked about the release itself. What it found is in the
+    counts beside it, so this never states a count of its own."""
+    if candidate.get("checked") is True:
+        _cleared, left, own = _counts(advice, candidate)
+        return "Checked against OSV." if left or own else "OSV lists no serious advisory for it."
+    why = _CHECK_WHY.get(candidate.get("check"), "not asked")
+    return (f"Not checked against OSV ({why}), so it may have advisories of its own; its own "
+            "review will say.")
+
+
+def _line_label(report, advice) -> str:
+    """The line the notice is about, named by the newest release inside the
+    range: `0.21` when `^0.21.0` admits no 0.22, otherwise that release's
+    major number (4 for `>=3.2,<5` whose newest release is 4.2.20)."""
+    line = advice["line"]
+    identity = report.get("resolved_identity") or {}
+    ecosystem = identity.get("ecosystem")
+    found = (report.get("evidence") or {}).get("fix_range")
+    base = _newest_inside(advice) or identity.get("version")
+    key = vetting._stable_key(ecosystem, base) if isinstance(base, str) and ecosystem in ("npm", "pypi") \
+        else None
+    if key is None or not isinstance(found, dict):
+        return str(line)
+    parts = key if ecosystem == "npm" else key[0]
+    major, minor = parts[0], (parts[1] if len(parts) > 1 else 0)
+    after = f"{major}.{minor + 1}.0" if ecosystem == "npm" else f"{major}.{minor + 1}"
+    try:
+        narrower = vetting.range_admits(ecosystem, found, base) and not vetting.range_admits(ecosystem, found, after)
+    except Exception:  # a label, never a failure
+        return str(line)
+    return f"{major}.{minor}" if narrower else str(major)
+
+
+def _newest_inside(advice):
+    newest = advice["notice"].get("newest")
+    return newest if isinstance(newest, str) and _VERSION_TEXT.fullmatch(newest) else None
+
+
+def _choice_head(report, advice) -> tuple:
+    """(at_top, own_only, unmaintained) of a stay/move choice: the reviewed
+    version is already the newest inside the range; the stay clears every
+    advisory of this version but has serious ones of its own; the line looks
+    unmaintained."""
+    stay, notice = advice["stay"], advice["notice"]
+    newest = _newest_inside(advice)
+    reviewed = (report.get("resolved_identity") or {}).get("version")
+    at_top = not stay and newest is not None and newest == reviewed
+    own_only = bool(stay) and _counts(advice, stay)[1] == 0 and _counts(advice, stay)[2] > 0
+    unmaintained = notice.get("kind") == "unmaintained" and newest is not None
+    return at_top, own_only, unmaintained
+
+
+def _prompt_fix_lines(report, advice) -> list:
+    """The prompt's lines under the advisories: the fixed version, or the head
+    of the choice and one line each for the stay and the move."""
+    rng = advice["range"]
+    fixed, stay, move, notice = advice["fixed"], advice["stay"], advice["move"], advice["notice"]
+    if fixed:
+        return ["; ".join([f"fixed version: {_fix_spec(report, fixed['version'])}, {_age_text(fixed)}, "
+                           f"inside {rng}", *_tags(fixed)])]
+    if not (stay or move):
+        return []
+    at_top, own_only, unmaintained = _choice_head(report, advice)
+    line, newest, newest_age = _line_label(report, advice), _newest_inside(advice), notice.get("newest_age_days")
+    clean = "is clean" if own_only else "clears these"
+    if unmaintained and notice.get("newest_deprecated") is True:
+        why = f"; line {line} looks unmaintained ({newest} is deprecated)"
+    elif unmaintained and _is_count(newest_age):
+        why = f"; line {line} looks unmaintained (last release {_ago(newest_age)})"
+    else:
+        why = ""
+    if at_top:
+        head = f"nothing newer inside {rng}{why}"
+    elif why or own_only or not move:
+        head = f"nothing inside {rng} {clean}" + (why or " yet")
+    else:
+        head = f"no fix inside {rng} yet"
+    lines = [head]
+    # The version only: the label above names the package, and a long name would wrap.
+    if stay:
+        cleared, left, own = _counts(advice, stay)
+        text = f"  stay: {stay['version']} clears {cleared}, leaves {left + own}" + (f" ({own} of its own)" if own else "")
+        lines.append("; ".join([text, *_tags(stay)]))
+    if move:
+        cleared, left, _own = _counts(advice, move)
+        text = f"  move: {move['version']} {_clears_text(cleared, cleared + left)}, {_outside_text(advice)}"
+        lines.append("; ".join([text, *_tags(move)]))
+    return lines
+
+
+def _compact_line(advice) -> str:
+    """The advisories and their fix on one line, for a one-package prompt whose
+    other reasons leave no room (`_render_approval`): no taller than the count
+    line it replaces. It names the releases, a major upgrade and anything not
+    checked; the denial and `cli.py show` say the rest."""
+    text = _serious_advisories(len(advice["serious"]))
+    fixed, stay, move = advice["fixed"], advice["stay"], advice["move"]
+    named = [c for c in (fixed, stay, move) if c]
+    if not named:
+        return f"{text}; no fixed version found"
+
+    def short(candidate):
+        return candidate["version"] + (" (major)" if candidate.get("major_upgrade") is True else "")
+    if fixed:
+        text += f"; fixed version: {short(fixed)}"
+    else:
+        paths = ([f"stay {short(stay)}"] if stay else []) + ([f"move {short(move)}"] if move else [])
+        text += "; no fix in range: " + " or ".join(paths)
+    return text + ("" if all(c.get("checked") is True for c in named) else "; not checked")
+
+
+def _denial_fix_lines(report, advice) -> list:
+    """The denial's lines under the advisories, one short fact each."""
+    rng, source = advice["range"], advice["source"]
+    fixed, stay, move, notice = advice["fixed"], advice["stay"], advice["move"], advice["notice"]
+    total = len(advice["serious"])
+    if fixed:
+        spec = _fix_spec(report, fixed["version"])
+        cleared, left, _own = _counts(advice, fixed)
+        which = "every serious advisory" if not left else f"{cleared} of the {total} serious advisories"
+        reviewed = ("each reviewed by GitHub" if fixed.get("reviewed") is True
+                    else "not every one reviewed by GitHub")
+        age = fixed.get("age_days")
+        lines = [f"fixed version: {spec} clears {which} of this version ({reviewed}).",
+                 f"  range: the lowest one found inside {rng}, {_range_origin(report, source)}"
+                 + ("; a major upgrade." if fixed.get("major_upgrade") is True else ".")]
+        passed = _passed_text(fixed)
+        if passed:
+            lines.append(f"  passed over: {passed}.")
+        lines.append("  check: " + _check_text(advice, fixed))
+        if not _is_count(age):
+            lines.append("  age: unknown; it gets its own review.")
+        elif fixed.get("settled") is False:
+            lines.append(f"  age: published {_plural(age, 'day')} ago, under {vetting.FRESH_VERSION_DAYS} "
+                         "days, so it is new and gets its own review.")
+        else:
+            lines.append(f"  age: published {_plural(age, 'day')} ago.")
+        lines.append(f"  to use it: once the user agrees, request {spec} by its exact version; it gets "
+                     "its own review.")
+        return lines
+    if not (stay or move):
+        if vetting.HISTORY_TOO_LARGE in (report.get("risk_signals") or []):
+            why = ("the release history could not be read, so no release was looked at. Each advisory "
+                   "above says where it is fixed.")
+        elif rng is None:
+            identity = report.get("resolved_identity") or {}
+            final = identity.get("ecosystem") in ("npm", "pypi") and vetting._stable_key(
+                identity["ecosystem"], str(identity.get("version"))) is not None
+            why = (("no range was recorded for this review" if final else "this version is not a final release")
+                   + ", so no release was looked at. Each advisory above says where it is fixed.")
+        else:
+            why = ("the guard found no release above this version that it could confirm clears every "
+                   "serious advisory. Each advisory above says where it is fixed.")
+        return [f"fixed version: none named: {why}"]
+    at_top, own_only, unmaintained = _choice_head(report, advice)
+    line, newest, newest_age = _line_label(report, advice), _newest_inside(advice), notice.get("newest_age_days")
+    outside = _outside_text(advice)
+    reviewed = (report.get("resolved_identity") or {}).get("version")
+    lines = [f"fix choice: releases inside {rng} clear the serious advisories of this version, but have "
+             "serious advisories of their own." if own_only else
+             f"fix choice: no release inside {rng} clears every serious advisory of this version.",
+             f"  range: {rng}, {_range_origin(report, source)}."]
+    if newest:
+        when = notice.get("newest_at") if isinstance(notice.get("newest_at"), str) else ""
+        text = f"  line: last release inside it {newest} on {_date(when)}"
+        text += f", {_ago(newest_age)}" if _is_count(newest_age) else ""
+        text += ", deprecated on npm" if notice.get("newest_deprecated") is True else ""
+        text += "; a newer line has released since" if notice.get("newer_line_since") is True else ""
+        lines.append(text + ".")
+        if move:
+            still = total - (_counts(advice, stay)[0] if stay else 0)
+            lag = notice.get("fix_lag_days")
+            text = (f"  fixed outside it: the advisories of the releases inside it are fixed in {move['version']}, "
+                    if still <= 0 else
+                    f"  fixed only outside it: {_serious_advisories(still)} fixed only in {move['version']}, ")
+            text += f"published {_date(move.get('published_at'))}"
+            text += f", {_plural(lag, 'day')} after the line's last release" if _is_count(lag) and lag > 0 else ""
+            text += "" if move.get("checked") is True else "; not checked against OSV"
+            lines.append(text + ".")
+        lines.append(f"  so: line {line} looks unmaintained." if unmaintained
+                     else f"  so: no fix inside {rng} yet.")
+    if stay and move:
+        lines.append("  Two choices for the user; the guard recommends neither:")
+    elif move and at_top:
+        lines.append(f"  One release clears these: {reviewed} is already the newest release inside {rng}, "
+                     "so the only release that clears them is outside it. Whether to move is the user's "
+                     "choice:")
+    elif move:
+        lines.append(f"  One release clears these: the guard found no release inside {rng} to stay on, so "
+                     "the only release that clears them is outside it. Whether to move is the user's choice:")
+    else:
+        lines.append(f"  One choice for the user: the guard found no release outside {rng} that clears "
+                     "them all. Whether to stay on it is the user's choice:")
+    if stay:
+        cleared, left, own = _counts(advice, stay)
+        text = (f"  stay: {_fix_spec(report, stay['version'])} inside the range clears {cleared} of {total} "
+                f"and leaves {left + own} open" + (f" ({own} of them its own)" if own else ""))
+        text += "".join(f"; {tag}" for tag in [_age_text(stay), *[t for t in _tags(stay, long=True)
+                                                                   if not t.startswith("not checked")]])
+        lines.append(f"{text}. {_check_text(advice, stay)}")
+    if move:
+        cleared, left, _own = _counts(advice, move)
+        text = f"  move: {_fix_spec(report, move['version'])} {_clears_text(cleared, cleared + left)}, {outside}"
+        text += "".join(f"; {tag}" for tag in [_age_text(move), *[t for t in _tags(move, long=True)
+                                                                   if not t.startswith("not checked")]])
+        passed = _passed_text(move)
+        lines.append(text + "." + (f" Passed over: {passed}." if passed else "") + " " + _check_text(advice, move))
+    return lines
+
+
+# Said once in a denial that has advisory lines. Any OSV record leaves the
+# version unresolved, so the vetter always runs first; which version to use is
+# the user's choice. It sets no order of its own, so it never contradicts the
+# approve steps below it.
+_ASK_USER = ("ask the user: which version to use is the user's choice. After the vetter's report, "
+             "tell the user what is named above. Do not choose a version for them and do not request "
+             "another version on your own. If a later review names a different fixed version than "
+             "the one the user agreed to, ask again.")
+
+
+# The advisory text one denial may carry in full. A manifest install opens up to
+# twenty reviews, and the next action comes after the package blocks: past this
+# many characters a package gets one line. Its report, which the vetter reads,
+# has the rest; no command is printed here, so no new verb enters a denial.
+_ADVISORY_DENIAL_CHARS = 3000
+
+
+def _denial_advisories(report, spent: list) -> list:
+    """The advisory lines of one package in a denial, in full while the denial's
+    budget lasts (`spent[0]`, shared by its packages), then on one line."""
+    lines = advisory_details(report)
+    size = sum(len(line) + 1 for line in lines)
+    if not lines or spent[0] + size <= _ADVISORY_DENIAL_CHARS:
+        spent[0] += size
+        return lines
+    return [f"advisory: {_compact_line(_advice(report))}; its review report lists them in full"]
+
+
+def advisory_details(report, limit: int = _ADVISORY_DENIAL_LINES) -> list:
+    """The advisory lines and the fix lines in full, as the denial and
+    `cli.py show` print them; [] for a report without serious advisories."""
+    advice = _advice(report)
+    if advice is None:
+        return []
+    lines = _advisory_lines(report, limit, vetting.ADVISORY_SUMMARY_CHARS, quote=True)
+    return [f"advisory: {line}" for line in lines] + _denial_fix_lines(report, advice)
+
+
+def _advised_suggestion(report, advice, alternative: str) -> str:
+    """Claude's suggestion under a version with serious advisories, when the
+    vetter's alternative is another release of this same package.
+
+    "Use it" is said of one release only: the fixed release the hook named
+    and checked against OSV, and only when the vetter named that exact
+    version, so the vetter's own rules for it (a fresh release, H7) were
+    applied. Any other version in the vetter's text may be an earlier release
+    the same advisories hold, and a bare name says no release at all: the
+    line then points at what the hook printed above and recommends nothing."""
+    fixed = advice["fixed"]
+    version = alternative.partition(":")[2].rpartition("@")[2] if "@" in alternative.partition(":")[2][1:] else None
+    if fixed and fixed.get("checked") is True and version == fixed["version"]:
+        return f"use {alternative} instead"
+    if fixed:
+        return "approve only if you need this exact version; see the fixed version above"
+    paths = [path for path in ("stay", "move") if advice[path]]
+    if paths:
+        return f"approve only if you need this exact version; see {' and '.join(paths)} above"
+    return "approve only if you need this exact version; no fixed version was named"
 
 
 def _unspent_approvals(root, installed, parsed, session_id, covered=(), scopes=None) -> list:
@@ -7068,11 +7636,16 @@ def _record_inflight(event: dict, root, decision) -> None:
 def _with_notice(decision, advanced):
     """the one-line notice goes to the person only, as `systemMessage`."""
     notice = disk_guard.render_notices(advanced.notices) if advanced is not None else ""
-    if not notice:
-        return decision
-    decision = decision if decision is not None else {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
-    decision["systemMessage"] = "\n".join(
-        part for part in (notice, decision.get("systemMessage")) if part)
+    if notice:
+        decision = decision if decision is not None else {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
+        decision["systemMessage"] = "\n".join(
+            part for part in (notice, decision.get("systemMessage")) if part)
+    # The run that seeds the disk record is the one moment the guard knows what was installed
+    # before it watched this project: said once, to the person and to Claude.
+    message, context = (disk_guard.render_preexisting(advanced.preexisting)
+                        if advanced is not None else ("", ""))
+    if message:
+        decision = _join_output(decision, message, context)
     return decision
 
 
@@ -8385,6 +8958,7 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
     # (ecosystem, name) pairs a gated manifest declares, so the unspent-approval
     # note does not report the command that is about to install them.
     covered = set()
+    covered_versions = {}
     session_id = event.get("session_id")
     # One allowance and one deadline for the whole invocation, whichever path
     # a package arrives by. Two paths with a budget each could add up to more
@@ -8487,6 +9061,12 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
                     f"PACKAGE_GUARD_ERROR: the manifest for {scope.kind} could not be read ({exc}). "
                     "Package operations are blocked until it is repaired.",
                 )
+            if scope.replaces:
+                # This segment installs the version it names in place of the one package.json
+                # and the lock hold, so that version is reviewed and the old one never lands.
+                # Only the root's own entry goes: a nested copy is in the tree check.
+                resolved = [d for d in resolved if d[0].lower() not in scope.replaces]
+                unresolved = [d for d in unresolved if d[0].lower() not in scope.replaces]
             pin = pm_pins.get((scope.kind, os.path.realpath(directory)))
             if pin:
                 # The pinned manager is downloaded and run: it is reviewed like
@@ -8522,6 +9102,7 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
                                  else scope.kind)
             for name, version, source in resolved:
                 covered.add((ecosystem, name))
+                covered_versions.setdefault((ecosystem, name), set()).add(version)
                 identity = {
                     "ecosystem": ecosystem,
                     "name": name,
@@ -8582,7 +9163,11 @@ def _acquisition(event: dict, root, command: str, early, advanced) -> dict | Non
     # record of a past decision, and OSV has moved since. Re-ask it about the
     # approved set before trusting it again.
     relevant = set(covered) | {(r.ecosystem, r.name) for r in parsed.requests}
-    blocked, audit_notes = _audit_vetted(root, relevant)
+    for request in parsed.requests:
+        if request.exact_version:
+            covered_versions.setdefault((request.ecosystem, request.name), set()).add(
+                request.exact_version)
+    blocked, audit_notes = _audit_vetted(root, relevant, covered_versions)
     if blocked:
         return blocked
     # Everything named or declared is vetted; what lands now is
