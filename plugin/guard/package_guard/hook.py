@@ -4758,22 +4758,48 @@ def _render_approval(reports, verdicts: dict | None = None) -> str:
     return "\n".join(lines + summary + [question])
 
 
+def _prompt_height(reports, verdicts) -> int:
+    return len(_render_approval(reports, verdicts).split("\n"))
+
+
+def _fitting_groups(reports, verdicts) -> list:
+    """`reports` in as few groups as a first-fit pass finds, each one a prompt Claude
+    Code shows whole. The packages with reasons under them are placed first, since
+    they take the most lines. A package whose own prompt is too tall is a group of
+    one: it cannot be split, and its prompt is asked as it is."""
+    def weight(report):
+        return -len(_package_details(report, verdicts.get(report["review_id"])))
+
+    groups = []
+    for report in sorted(reports, key=weight):
+        for group in groups:
+            if _prompt_height(group + [report], verdicts) <= _PROMPT_LINES:
+                group.append(report)
+                break
+        else:
+            groups.append([report])
+    return groups
+
+
 def _prompt_too_tall(root, reports, verdicts) -> dict | None:
     """A denial for an approve whose prompt Claude Code would fold: the user would
-    approve a package, or a reason against one, without seeing it."""
-    height = len(_render_approval(reports, verdicts).split("\n"))
+    approve a package, or a reason against one, without seeing it. It names the
+    fewest approve commands found whose prompts are each shown whole, so the agent
+    does not fall back to groups of two or three."""
+    height = _prompt_height(reports, verdicts)
     if height <= _PROMPT_LINES or len(reports) < 2:
         return None
-    ids = [r["review_id"] for r in reports]
-    half = (len(ids) + 1) // 2
+    groups = _fitting_groups(reports, verdicts)
     return _decision(
         "deny",
         f"PACKAGE_GUARD_UNSUPPORTED: the prompt for this approve is {height} lines and Claude "
         f"Code shows the user {_PROMPT_LINES}, so a package or a reason would be hidden. Nothing "
-        "was approved. Split it: run these one after another, each as a simple standalone "
-        "command (no `cd`, no `&&`):\n"
-        + _command_lines([store.cli_command(root, "approve", " ".join(part))
-                          for part in (ids[:half], ids[half:])]),
+        f"was approved. Split it into these {len(groups)} commands, exactly as written: each "
+        "one's prompt is shown whole, so do not split them further. Run them one after another, "
+        "each as a simple standalone command (no `cd`, no `&&`):\n"
+        + _command_lines([store.cli_command(root, "approve",
+                                            " ".join(r["review_id"] for r in group))
+                          for group in groups]),
     )
 
 

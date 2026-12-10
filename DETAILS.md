@@ -1324,9 +1324,11 @@ commands confuse Claude and can let packages through the other one's path.
   have those packages reviewed, ask Claude to run the project's install command
   (`npm ci`, `uv sync`, `pip install -r requirements.txt`).
 - **Many packages take several prompts.** Claude Code shows 10 lines of an
-  approval prompt, so the guard asks about a few packages at a time. An old
-  project with 36 dependencies took 18 prompts the first time. A teammate who
-  clones the project afterwards gets none.
+  approval prompt, so the guard asks about as many packages as fit: about 12
+  recommended ones, fewer when a package has a note under it. When Claude asks
+  for more than fit, the guard gives it the groups that do. A package that needs
+  your decision or is NOT recommended still gets a prompt of its own. A teammate
+  who clones the project afterwards gets none.
 - **A deprecated version is marked NOT recommended, even when that is its only
   flag.** All of ESLint 9 is deprecated, for example. npm installs a whole
   `package.json` or nothing, so such a project needs you to approve that version

@@ -1,5 +1,25 @@
 # Release notes
 
+## v1.12.10
+
+Fewer approval prompts when you open an old project for the first time.
+
+**Changed.** Claude Code shows 10 lines of an approval prompt, so the guard
+asks about as many packages as fit in them. When Claude asked for more than
+fit, the guard only told it to cut the list in half, and Claude fell back to
+two or three packages a prompt. The guard now gives Claude the groups that
+fit. In our test project with 36 packages, the first install took 13 prompts
+where it took 18 before, and the 27 recommended packages took 5 prompts where
+29 took 11.
+
+Nothing else changes: the same packages are reviewed, every prompt still shows
+every package it approves, and a package that needs your decision or is NOT
+recommended still gets a prompt of its own.
+
+**Checked.** In a Docker Sandbox with Claude Code 2.1.340, in the mode that
+skips permission prompts: the test project installed and ran, and no package
+reached disk before its approval.
+
 ## v1.12.9
 
 The guard now names the fix for a vulnerable version, and it behaves better in
