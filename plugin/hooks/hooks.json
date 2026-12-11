@@ -56,6 +56,11 @@
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/pg-provision\"",
             "timeout": 120
+          },
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/pg-run\" \"${CLAUDE_PLUGIN_ROOT}/guard/package_guard/session_notice.py\" 0",
+            "timeout": 10
           }
         ]
       }

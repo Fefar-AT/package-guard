@@ -30,8 +30,8 @@
 #      python3.11 on PATH if one exists, otherwise stops with a message;
 #   3. clones the Package Guard repository (PG_REPO at PG_REF) into PG_HOME;
 #   4. runs install.py from that clone against the project, which copies the
-#      guard in, merges .claude/settings.json, appends CLAUDE.md, seeds the
-#      state directory and .gitignore. Re-running is the upgrade path.
+#      guard in, merges .claude/settings.json, seeds the state directory
+#      and .gitignore, and writes nothing into CLAUDE.md. Re-running is the upgrade path.
 #
 # Nothing is written outside ~/.local/bin (uv), ~/.local/share/uv (a managed
 # Python, only if needed), PG_HOME (the clone) and the project. The guard itself installs no packages: it is standard library only.

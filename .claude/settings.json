@@ -44,6 +44,18 @@
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PROJECT_DIR/.claude/hooks/package_guard/run.sh\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/package_guard/session_notice.py\" 0",
+            "_comment": "The session notice: one paragraph saying whether the guard is on, warning or off. No matcher, so it runs on startup, resume, clear and compact. Not a gate: it exits 0 on any failure and a missing runner prints nothing.",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

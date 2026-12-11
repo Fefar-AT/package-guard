@@ -2,15 +2,14 @@
 name: setup
 description: >-
   Set up Package Guard's project state after the plugin is installed:
-  /package-guard:setup. Seeds the vetted/declined records, the CLAUDE.md
-  Packages section and the .gitignore lines, and migrates an older file-based
-  install. Run once per project. Use only when the user asks to set up Package Guard.
+  /package-guard:setup. Seeds the vetted/declined records and the .gitignore
+  lines, and migrates an older file-based install. Run once per project. Use only when the user asks to set up Package Guard.
 disable-model-invocation: true
 ---
 
 # Package Guard project setup
 
-The plugin already guards every project. Without setup, nothing is
+The plugin already guards every project it is turned on for. Without setup, nothing is
 pre-approved and every new package needs your approval; setup adds the
 per-project files that make the guard useful to a team.
 
@@ -21,8 +20,11 @@ In the project root, nothing else, nothing outside it:
 - `.claude/package-guard/vetted.json` and `declined.json`, empty, only if absent.
   Existing approvals are never touched.
 - `.claude/package-guard/reports/.gitignore`.
-- a `## Packages` section in `CLAUDE.md` (created if missing).
 - machine-local state lines in `.gitignore`.
+
+It writes nothing into `CLAUDE.md` or `AGENTS.md`. If an earlier version left a
+`## Packages` section in `CLAUDE.md`, setup removes it, unless someone has
+edited it; then it stays and the output says so.
 
 It copies no hooks. If the project has the older file-based install
 (`.claude/hooks/package_guard/` or guard hook entries in `.claude/settings.json`),
@@ -57,6 +59,11 @@ directory Claude Code was started in. Write it out in full before showing a comm
    and after a migration that includes the removed old install: a teammate who
    pulls only part of it keeps the old hooks beside the plugin. If it removed an
    old install, they also restart Claude Code so the old hooks unload.
+4. If the output says this project's settings do not turn the plugin on,
+   show them the `claude plugin install … --scope project` command it
+   printed and say what it does: it turns the plugin on in the project's
+   `.claude/settings.json`, which they then commit, and each teammate runs the
+   same command once. It is their choice; do not run it for them.
 
 If it says no runner was found, the user needs uv once and then a restart; the
 SessionStart message already says how. Do not run the installer from the Bash

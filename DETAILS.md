@@ -85,16 +85,24 @@ command is blocked when the guard's own check cannot run.
 1. Install (the repository `Fefar-AT/package-guard` is public; no GitHub
    login is needed):
 
-   ```bash
-   claude plugin install package-guard --marketplace Fefar-AT/package-guard
-   ```
-
-   The same in two steps:
+   Run it inside the project folder:
 
    ```bash
-   claude plugin marketplace add Fefar-AT/package-guard
-   claude plugin install package-guard@package-guard
+   claude plugin install package-guard --marketplace Fefar-AT/package-guard --scope project
    ```
+
+   `--scope project` writes one entry, `enabledPlugins`, into the project's
+   `.claude/settings.json`. Commit that file: the project then carries the
+   guard, and your other projects are left alone. Each teammate runs the same
+   command once in their own copy. Claude Code does not install a project's
+   plugins by itself, and a teammate who skips the command has no guard there
+   and sees no warning outside the Errors tab of `/plugin`. If everyone must
+   have it, use the Team plan's **Required** setting above, or the file install,
+   which travels with the repository.
+
+   To guard every project on your own machine instead, leave `--scope project`
+   out. Do that on a Frappe bench, where sessions also start inside
+   `apps/<app>`. `/package-guard:setup` says which of the two a project has.
 
 2. Once per project, run `/package-guard:setup` (type the command Claude shows
    you with a `!` in front).
@@ -211,8 +219,8 @@ there. The kit sets `UV_LINK_MODE=copy` so that uv's own copies are quiet.
 
 ### Setup
 
-`/package-guard:setup` tells you what it will write (the approval records, a
-`## Packages` section in `CLAUDE.md`, `.gitignore` lines), asks, and writes it.
+`/package-guard:setup` tells you what it will write (the approval records and
+`.gitignore` lines), asks, and writes it.
 A project with the older file-based install is migrated: the old hooks are
 removed so they never run twice, and your approvals are kept. Run the `git add`
 and `git commit` it prints: they commit the removed hooks too, so teammates who
@@ -325,9 +333,16 @@ library only.
 ## What gets added to your project
 
 With the plugin, `/package-guard:setup` writes only the approval records under
-`.claude/package-guard/`, a `## Packages` section in `CLAUDE.md` and the
-`.gitignore` lines below. The guard itself lives in the plugin. Review them
+`.claude/package-guard/` and the `.gitignore` lines below. The guard itself
+lives in the plugin. Review them
 before you commit them.
+
+**Nothing is written to your `CLAUDE.md` or `AGENTS.md`.** Those files are
+yours. Claude learns how to work with the guard from the guard's own skill, and
+at the start of each session the guard tells Claude in one line whether it is
+on. Versions before 1.12.11 added a `## Packages` section to `CLAUDE.md`. The
+next setup or install removes that section if nobody has changed it. If you
+have edited it, it stays, and you can delete it yourself.
 
 With the install.sh fallback, the installer adds all of this:
 
@@ -337,7 +352,6 @@ With the install.sh fallback, the installer adds all of this:
   is already there
 - `.claude/package-guard/`: `vetted.json`, `declined.json` and
   `reports/.gitignore`, your approvals
-- `CLAUDE.md`: a `## Packages` section, appended
 - `.gitignore`: a `# Package Guard -- machine-local state, not project state`
   header and 12 lines under it: the guard's machine-local files in
   `.claude/package-guard/` and the guard's `__pycache__`. Running the installer
@@ -1201,6 +1215,7 @@ changed it, it is your own list and the guard still reads it.
 | A package installs with no prompt | The hooks are not loaded | Restart Claude Code in the project root; run `--check` |
 | A refusal that does not start with `PACKAGE_GUARD_` | Something other than the guard blocked it | Read the message; the guard is not involved |
 | `PACKAGE_GUARD_ERROR` on every review | The registries or `api.osv.dev` are unreachable | Check your network or proxy |
+| Every review fails with `CERTIFICATE_VERIFY_FAILED` | The guard cannot find your machine's trusted certificates. It looks in the usual places, NixOS included; your machine keeps them somewhere else | Set `SSL_CERT_FILE` to your CA bundle file in the shell that starts Claude Code, then restart Claude Code |
 | With the sandbox on Linux, Claude Code will not start | `bubblewrap` or `socat` is missing | Install them, or re-install without `PG_SANDBOX=1` |
 | A guard command fails with one line, `error: could not use <file>` | It ran inside Claude Code's sandbox, which may not write the guard's files | Type the `! ...` command the line ends with. See [the sandbox](#optional-the-sandbox) |
 

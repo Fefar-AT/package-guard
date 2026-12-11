@@ -11,8 +11,10 @@ import ast
 import base64
 import configparser
 import json
+import os
 import re
 import shlex
+import ssl
 import sys
 import threading
 import time
@@ -198,7 +200,87 @@ class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-_OPENER = urllib.request.build_opener(_SameHostRedirect())
+# Where a system keeps its CA bundle as one file. The guard's Python is a
+# uv-managed build whose OpenSSL looks in /etc/ssl/cert.pem and a hashed
+# /etc/ssl/certs; NixOS has neither, only the bundle file, so every HTTPS call
+# failed there with CERTIFICATE_VERIFY_FAILED.
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",   # Debian, Ubuntu, NixOS, Arch
+    "/etc/pki/tls/certs/ca-bundle.crt",     # Fedora, RHEL
+    "/etc/ssl/ca-bundle.pem",               # openSUSE
+)
+_HASHED_CERT = re.compile(r"[0-9a-f]{8}\.\d+\Z")
+_CERT_HINT = ("this machine's certificate store was not found or does not cover the host; "
+              "set SSL_CERT_FILE to your CA bundle file and start Claude Code again")
+
+
+def _system_ca_bundle(environ=None, default_paths=None, exists=os.path.isfile,
+                      listdir=os.listdir, platform=None) -> str | None:
+    """A CA bundle file to load, or None when Python's own defaults will do.
+
+    The environment wins: with SSL_CERT_FILE or SSL_CERT_DIR set, OpenSSL reads
+    them and this returns None. So does a default cafile that exists, or a
+    default capath holding hashed certificates. Only when the defaults are empty
+    is a known system bundle named. Verification is never relaxed.
+    """
+    environ = os.environ if environ is None else environ
+    # Linux only. On Windows `/etc/ssl/...` is a path on the current drive that
+    # any local user can create, and loading it would replace the system store.
+    if not (sys.platform if platform is None else platform).startswith("linux"):
+        return None
+    if environ.get("SSL_CERT_FILE") or environ.get("SSL_CERT_DIR"):
+        return None
+    paths = ssl.get_default_verify_paths() if default_paths is None else default_paths
+    if paths.openssl_cafile and exists(paths.openssl_cafile):
+        return None
+    try:
+        if paths.openssl_capath and any(_HASHED_CERT.match(n) for n in listdir(paths.openssl_capath)):
+            return None
+    except OSError:
+        pass
+    for candidate in (environ.get("NIX_SSL_CERT_FILE"), *_SYSTEM_CA_BUNDLES):
+        if candidate and exists(candidate):
+            return candidate
+    return None
+
+
+def _build_opener():
+    handlers = [_SameHostRedirect()]
+    try:
+        bundle = _system_ca_bundle()
+        if bundle:
+            handlers.append(urllib.request.HTTPSHandler(
+                context=ssl.create_default_context(cafile=bundle)))
+    except (OSError, ssl.SSLError):
+        pass  # the default context stands; a bad bundle must not stop the guard loading
+    return urllib.request.build_opener(*handlers)
+
+
+class _LazyOpener:
+    """The opener, built on the first request.
+
+    The hook imports this module for every command, most of which make no
+    request; where a bundle file is loaded, parsing it costs tens of
+    milliseconds, so it is paid only by a run that goes to the network.
+    """
+
+    def __init__(self):
+        self._built = None
+
+    def _opener(self):
+        if self._built is None:
+            self._built = _build_opener()
+        return self._built
+
+    @property
+    def handlers(self):
+        return self._opener().handlers
+
+    def open(self, *args, **kwargs):
+        return self._opener().open(*args, **kwargs)
+
+
+_OPENER = _LazyOpener()
 
 # Documents the review reads as text rather than JSON: the build files of a
 # repository's Python project.
@@ -248,6 +330,8 @@ def _request_json(url: str, data=None):
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         if _transient(exc):
             raise TransientProviderError(f"{url}: {exc}")
+        if isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError):
+            raise ProviderError(f"{url}: {exc} ({_CERT_HINT})")
         raise ProviderError(f"{url}: {exc}")
     if len(raw) > MAX_BODY_BYTES:
         raise ResponseTooLarge(f"{url}: response exceeds the {MAX_BODY_BYTES}-byte limit")

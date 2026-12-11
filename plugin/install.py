@@ -25,7 +25,9 @@ What one run does, in the order the README's manual procedure lists:
      rules that lock the guard's own files and, with --sandbox only, the strict
      sandbox block, into .claude/settings.json, keeping every
      unrelated key and never adding an entry that is already there;
-  3. appends the `## Packages` section to CLAUDE.md if it is absent;
+  3. writes nothing into CLAUDE.md or AGENTS.md, and removes the
+     `## Packages` section an earlier version wrote there when nobody has
+     edited it;
   4. seeds .claude/package-guard/ with empty vetted.json / declined.json and
      the reports/.gitignore -- existing state is never touched;
   5. adds the machine-local ignore lines (guard state, the hook's __pycache__) to .gitignore;
@@ -41,8 +43,8 @@ written.
 
 --plugin is the setup for the Claude Code plugin (`/package-guard:setup` runs it). The
 plugin carries the hooks, so this seeds only project state: vetted.json /
-declined.json when absent, reports/.gitignore, the `## Packages` CLAUDE.md
-section (worded without file-install paths) and the .gitignore lines. It copies no
+declined.json when absent, reports/.gitignore and the .gitignore lines, and removes
+an unedited `## Packages` CLAUDE.md section an earlier version wrote. It copies no
 hooks and merges no hook entries. A project that already has the file-based install
 is migrated: the old hook entries, deny rules and copied code are removed so the
 hooks never run twice, and vetted.json / declined.json are kept.
@@ -54,6 +56,7 @@ PACKAGE_GUARD_UNSUPPORTED by design), so this is the human's command.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shlex
@@ -232,57 +235,38 @@ GITIGNORE_LINES = (
 MODE_LOCAL_FILES = (".mode.local.json", ".mode-log.jsonl", ".mode-seen.json",
                     ".mode-snapshot.json", ".environment.local.json")
 
-# The clause v1.10.0 retired ("never use pnpm/yarn/bun") and its replacement;
-# re-running the installer swaps one for the other in an existing section.
-OLD_MANAGER_CLAUSE = "use `pnpm`/`yarn`/`bun`,"
-NEW_MANAGER_CLAUSE = (
-    "use a package manager other than `npm`/`npx`, `pip`, `uv`, `pnpm`, `bun` or "
-    "Yarn Berry 4.14+ (`pipx`, `poetry`, `conda`, `corepack` and Yarn Plug'n'Play "
-    "are refused; Yarn Classic and `bench` are gated),")
-# The approval sentence before owner trust (v1.12.4), and its replacement.
-OLD_PERMISSION_CLAUSE = "required for every new project package/version approval.\n"
-NEW_PERMISSION_CLAUSE = (
-    "required for every new project package/version approval, except the packages\n"
-    "of an upstream Frappe app (GitHub owner `frappe`), which Package Guard approves\n"
-    "itself unless a person has turned owner trust off.\n")
-
-# The hand-edit rule before v1.12.4, which read as forbidding the one way a Frappe custom app declares a
-# package, and its replacement.
-OLD_HAND_EDIT_CLAUSE = ("lockfiles to add a\ndependency, use a package manager other than `npm`/`npx`, `pip`, "
-                        "`uv`, `pnpm`,\n")
-NEW_HAND_EDIT_CLAUSE = ("lockfiles to add a\ndependency (a Frappe custom app declares its own in its `pyproject.toml`, "
-                        "and\n`bench setup requirements` reviews them), use a package manager other than\n"
-                        "`npm`/`npx`, `pip`, `uv`, `pnpm`,\n")
-
-# Plugin projects: the guard's code lives in the plugin, so the section names no
-# file-install hook path. The plugin's own hook enforces the file locks.
-PLUGIN_PACKAGES_SECTION = """\
-## Packages
-
-User trust catalogs identify established packages; they never grant project
-installation approval. Never change `~/.config/package-guard/` or the bundled
-`trusted-packages.json` to make an installation pass. Human permission is
-required for every new project package/version approval, except the packages
-of an upstream Frappe app (GitHub owner `frappe`), which Package Guard approves
-itself unless a person has turned owner trust off.
-
-Every Bash command passes the Package Guard plugin's PreToolUse hook, and every
-one is reconciled against disk afterwards. Before adding, syncing, or running any
-dependency-touching command, invoke the `package-guard` skill and follow it.
-
-Never: hand-edit `package.json` / `pyproject.toml` / lockfiles to add a
-dependency (a Frappe custom app declares its own in its `pyproject.toml`, and
-`bench setup requirements` reviews them), use a package manager other than
-`npm`/`npx`, `pip`, `uv`, `pnpm`,
-`bun` or Yarn Berry 4.14+ (`pipx`, `poetry`, `conda`, `corepack` and Yarn
-Plug'n'Play are refused; Yarn Classic and `bench` are gated), wrap installs in
-`sh -c`/`eval`, use any
-other installer or wrapper to get packages onto disk, edit the project's
-Package Guard state directory, or disable or uninstall the `package-guard`
-plugin. Package Guard is the only gate in this project; if a Bash denial does
-not start with `PACKAGE_GUARD_`, it did not come from this project — tell the
-user and stop.
-"""
+# Until v1.12.10 the installer wrote a `## Packages` section into the project's
+# CLAUDE.md. It writes nothing there now. These are the SHA-256 of
+# every text of that section the guard shipped (file and plugin wording, and
+# each one after the clause swaps an upgrade made), with runs of whitespace
+# collapsed. A section that matches one is the guard's own and is removed; any
+# other has been edited by a person and is left alone.
+LEGACY_SECTION_HASHES = frozenset({
+    "08719254b30757faed35dbae57849d8e7995ae7fda766738e080750dbc4c1ac1",
+    "0fb7c36eae2ebd0ff31fe06cb0886ab4f19958ee2193e04c108895e7bbb40588",
+    "15cba459928505f9289ce4deb349111eacada4bf6560f0015d077f337d6dc99b",
+    "1afc37953f515f7d111d58dc5832b488b08865ea0ec5813d7650b2a267f67f51",
+    "1ec39ff90ea86909ea16d461876a8fe386234e757e6594010aeecdb403db6be6",
+    "2996f629d9277cc212c7a1a122578926511d23680c0b3ce435386de183ef769d",
+    "2a949cfb5b0d7b19c92ad758f9719ff095431288528dc970106a968f8e5421dc",
+    "3e7787a4ce12a01a90c1d894f9ef678f82a7d5d1e3e2db835fe1aa8c17638572",
+    "5c35b95c00f32a62562eef57713b9f7203196ae5acdaeb3e5ec37beb314ea362",
+    "74f5ac12c9547ed4debf7a7395d2ff7afa052f5caf3c39d2895d7f166a84ee80",
+    "767959cb03609bb9eeb6f51eeaed3b56f45fbef5438d6d156cb158a191bb1f1c",
+    "7bc969c3fdcae565416a28b1bae17f91023ec12f326096184a8007f0ccb1adb7",
+    "8a79400a6ce6ab4f86b906f36ac80e7bfd089747c6bc94d9de3a1eef23509953",
+    "8aad3e29c2772625d5d58eac31d52dd52e9da58be0ae73eba84df16372f0ef12",
+    "90fab84778c8b08aae623870d7d8252a4724bc6be3e73a83976e896492b56e77",
+    "bdd8b01cdf77b7c4e66873ce27d0cd5b7def70048fe2770a48ebf5f3f37d5045",
+    "c10e0fb918e8f844e28c80ba895c004ec99a51b4cd2f7ac2fb6e4404d0b31793",
+    "c4d89680b77a454b68eff1ca5bbc29a68bff61fc04d6c1cfe74bec133a8aebe2",
+    "d152ae3ea3aa91d4a9eee338182d8a6ac6694fdbaf1bef141f9426e4e0c54c8b",
+    "d5213afde9f8dfc8979e8e273cdfd399ee23726c74beb0dd5d5b467cbdb69a89",
+    "dcaece455616673f28bab0a67240d093674769750a25aed1a1cb0b2c2aa2423e",
+    "e850ef411f4ff069fc720f9dec1d03d0da019ad81ff96f4260baa3ec54e13aaa",
+    "fcb7787c15419be16c6a6d42fa4dd0492db101292c45656dffb0100aa34fb5e0",
+})
+CLAUDE_MD_INSTALLER_HEADING = "# Project instructions"
 
 GITATTRIBUTES_HEADER = "# Package Guard -- LF on every checkout; run.sh fails on CRLF"
 GITATTRIBUTES_LINES = (
@@ -386,17 +370,6 @@ def _guard_settings() -> tuple[dict[str, list], list[str]]:
     if not hooks or not deny:
         raise InstallError(f"{SOURCE / SETTINGS} carries no Package Guard registration")
     return hooks, deny
-
-
-def _packages_section() -> str:
-    """The `## Packages` section of this clone's CLAUDE.md, heading included."""
-    text = (SOURCE / "CLAUDE.md").read_text(encoding="utf-8")
-    start = text.find(CLAUDE_MD_HEADING)
-    if start < 0:
-        raise InstallError(f"{SOURCE / 'CLAUDE.md'} has no '{CLAUDE_MD_HEADING}' section")
-    end = text.find("\n## ", start + len(CLAUDE_MD_HEADING))
-    section = text[start:] if end < 0 else text[start:end]
-    return section.rstrip() + "\n"
 
 
 def _check_source() -> None:
@@ -701,47 +674,99 @@ def _remove_sandbox(settings: dict) -> bool:
     return removed
 
 
-def _section_of(text: str) -> str:
-    start = text.find(CLAUDE_MD_HEADING)
-    if start < 0:
-        return ""
-    end = text.find("\n## ", start + len(CLAUDE_MD_HEADING))
-    return text[start:] if end < 0 else text[start:end]
+def _read_claude_md(target: Path) -> str | None:
+    """CLAUDE.md as it is on disk, line endings kept; None when it cannot be read as UTF-8."""
+    try:
+        with open(target / "CLAUDE.md", encoding="utf-8", newline="") as handle:
+            return handle.read()
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
-def _append_claude_md(target: Path, plugin: bool = False) -> list[str]:
+def _section_span(text: str) -> tuple[int, int] | None:
+    """Where the `## Packages` section starts and ends in a CLAUDE.md, or None."""
+    match = re.search(r"^﻿?%s[ \t]*\r?$" % re.escape(CLAUDE_MD_HEADING), text, re.MULTILINE)
+    if not match:
+        return None
+    start = match.start() + (1 if match.group().startswith("﻿") else 0)
+    end = text.find("\n## ", match.end())
+    return start, (len(text) if end < 0 else end + 1)
+
+
+def _section_key(section: str) -> str:
+    return hashlib.sha256(re.sub(r"\s+", " ", section).strip().encode("utf-8")).hexdigest()
+
+
+def _inside_fence(text: str, start: int) -> bool:
+    """The heading sits inside a fenced code block: someone is quoting the section."""
+    fences = re.findall(r"^[ \t]*(?:```|~~~)", text[:start], re.MULTILINE)
+    return len(fences) % 2 == 1
+
+
+def legacy_section_state(target: Path) -> str:
+    """`absent`, `shipped` (the guard's own text) or `edited`."""
+    text = _read_claude_md(target)
+    if text is None:
+        return "absent"
+    span = _section_span(text)
+    if span is None:
+        return "absent"
+    if _inside_fence(text, span[0]):
+        return "edited"
+    return "shipped" if _section_key(text[span[0]:span[1]]) in LEGACY_SECTION_HASHES else "edited"
+
+
+def remove_legacy_section(target: Path) -> list[str]:
+    """Remove the `## Packages` section an earlier version wrote.
+
+    Only a text the guard shipped is removed. A section a person has edited is
+    theirs: it stays, and the line returned says so. Nothing outside the section
+    changes except the blank lines that separated it: line endings, trailing
+    spaces and the end of the file stay as they were. A CLAUDE.md left with
+    nothing but the installer's own heading is deleted. A file that cannot be
+    written is left alone and the run goes on.
+    """
+    state = legacy_section_state(target)
+    if state == "absent":
+        return []
+    if state == "edited":
+        return [f"kept     CLAUDE.md {CLAUDE_MD_HEADING} (edited since Package Guard wrote it; "
+                "the guard no longer needs it, remove it when you like)"]
     path = target / "CLAUDE.md"
-    section = PLUGIN_PACKAGES_SECTION if plugin else _packages_section()
-    if path.exists():
-        text = path.read_text(encoding="utf-8")
-        if CLAUDE_MD_HEADING in text:
-            if plugin and HOOK_MARK in _section_of(text):
-                # Migration: the file-install wording names paths that are gone.
-                start = text.find(CLAUDE_MD_HEADING)
-                end = text.find("\n## ", start + len(CLAUDE_MD_HEADING))
-                tail = "" if end < 0 else "\n" + text[end + 1:]
-                path.write_text(text[:start] + section + tail, encoding="utf-8", newline="\n")
-                return [f"updated  CLAUDE.md {CLAUDE_MD_HEADING} (plugin wording)"]
-            # Upgrade: swap only retired clauses, so a section the project has
-            # edited keeps its own wording.
-            start = text.find(CLAUDE_MD_HEADING)
-            end = text.find("\n## ", start + len(CLAUDE_MD_HEADING))
-            end = len(text) if end < 0 else end
-            body, changed = text[start:end], []
-            for old, new, label in ((OLD_MANAGER_CLAUSE, NEW_MANAGER_CLAUSE, "package manager wording"),
-                                    (OLD_PERMISSION_CLAUSE, NEW_PERMISSION_CLAUSE, "Frappe approval wording"),
-                                    (OLD_HAND_EDIT_CLAUSE, NEW_HAND_EDIT_CLAUSE, "Frappe custom app wording")):
-                if old in body:
-                    body = body.replace(old, new)
-                    changed.append(f"updated  CLAUDE.md {CLAUDE_MD_HEADING} ({label})")
-            if changed:
-                path.write_text(text[:start] + body + text[end:], encoding="utf-8", newline="\n")
-            return changed
-        joiner = "" if text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
-        path.write_text(text + joiner + section, encoding="utf-8", newline="\n")
-    else:
-        path.write_text("# Project instructions\n\n" + section, encoding="utf-8", newline="\n")
-    return [f"section  CLAUDE.md {CLAUDE_MD_HEADING}"]
+    text = _read_claude_md(target)
+    start, end = _section_span(text)
+    before, after = text[:start], text[end:]
+    if not after:
+        # The section ended the file: drop the blank lines that led up to it.
+        before = re.sub(r"(\r?\n)(?:\r?\n)+\Z", r"\1", before)
+    try:
+        if (not after and before.strip().strip("﻿").strip() in ("", CLAUDE_MD_INSTALLER_HEADING)
+                and not path.is_symlink()):
+            path.unlink()
+            return [f"removed  CLAUDE.md (it held only the {CLAUDE_MD_HEADING} section Package Guard wrote)"]
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(before + after)
+    except OSError as exc:
+        return [f"kept     CLAUDE.md {CLAUDE_MD_HEADING} (could not write the file: {exc.strerror or exc}; "
+                "the guard no longer needs the section, remove it when you like)"]
+    return [f"removed  CLAUDE.md {CLAUDE_MD_HEADING} (Package Guard no longer writes to CLAUDE.md)"]
+
+
+def legacy_section_row(target: Path) -> tuple[bool, str]:
+    """The --check row: no section of the guard's own is left in CLAUDE.md."""
+    state = legacy_section_state(target)
+    if state == "shipped":
+        return False, (f"CLAUDE.md still carries the {CLAUDE_MD_HEADING} section an earlier version wrote; "
+                       "re-run the installer, which removes it")
+    if state == "edited":
+        return True, (f"CLAUDE.md has a {CLAUDE_MD_HEADING} section you have edited; the guard leaves it, "
+                      "and no longer needs it")
+    return True, "CLAUDE.md carries no Package Guard section"
+
+
+def _claude_md_paths(changed: list[str]) -> tuple[str, ...]:
+    """CLAUDE.md belongs in the printed commit only when this run changed it."""
+    return ("CLAUDE.md",) if any(line.startswith("removed  CLAUDE.md") for line in changed) else ()
 
 
 def _seed_state(target: Path) -> list[str]:
@@ -811,7 +836,7 @@ def install(target: Path, sandbox: bool = False) -> list[str]:
     changed = []
     changed += _copy_components(target)
     changed += _merge_settings(target, sandbox)
-    changed += _append_claude_md(target)
+    changed += remove_legacy_section(target)
     changed += _seed_state(target)
     changed += _append_gitignore(target)
     changed += _append_gitattributes(target)
@@ -847,7 +872,7 @@ def install_plugin(target: Path) -> list[str]:
     changed = []
     if has_file_install(target):
         changed += _remove_file_install(target)
-    changed += _append_claude_md(target, plugin=True)
+    changed += remove_legacy_section(target)
     changed += _seed_state(target)
     changed += _append_gitignore(target)
     return changed
@@ -856,10 +881,6 @@ def install_plugin(target: Path) -> list[str]:
 def check_plugin(target: Path) -> list[tuple[bool, str]]:
     rows = [(not has_file_install(target),
              "no file-based install left (its hooks would run twice beside the plugin)")]
-    claude_md = target / "CLAUDE.md"
-    text = claude_md.read_text(encoding="utf-8") if claude_md.exists() else ""
-    rows.append((CLAUDE_MD_HEADING in text and HOOK_MARK not in _section_of(text),
-                 f"CLAUDE.md has the plugin {CLAUDE_MD_HEADING} section"))
     for name in ("vetted.json", "declined.json"):
         rows.append(((target / STATE_DIR / name).is_file(), str(STATE_DIR / name)))
     reports_ignore = STATE_DIR / "reports" / ".gitignore"
@@ -868,10 +889,50 @@ def check_plugin(target: Path) -> list[tuple[bool, str]]:
     present = set(gitignore.read_text(encoding="utf-8").splitlines()) if gitignore.exists() else set()
     rows.append((all(l in present for l in GITIGNORE_LINES), ".gitignore lists the local state files"))
     rows.append(mode_row(target))
+    rows.append(legacy_section_row(target))
+    rows.append(plugin_scope_row(target))
     app_target = refuse_app_target(target)
     if app_target is not None:
         rows.append((False, app_target))
     return rows
+
+
+# The plugin as Claude Code names it, and the one command that installs it for a project.
+PLUGIN_ID = "package-guard@package-guard"
+PLUGIN_PROJECT_INSTALL = ("claude plugin install package-guard "
+                          "--marketplace Fefar-AT/package-guard --scope project")
+
+
+def plugin_enabled_for_project(target: Path) -> bool:
+    """The project's own settings.json turns the plugin on, so it is the project
+    that carries the guard, not one person's Claude Code."""
+    try:
+        enabled = _load_json(target / SETTINGS, "the guard").get("enabledPlugins")
+    except (InstallError, OSError):
+        return False
+    if not isinstance(enabled, dict):
+        return False
+    # The marketplace may carry another name (a local folder, an organization's).
+    plugin = PLUGIN_ID.split("@")[0] + "@"
+    return any(isinstance(key, str) and key.startswith(plugin) and value is True
+               for key, value in enabled.items())
+
+
+def plugin_scope_row(target: Path) -> tuple[bool, str]:
+    """Where the plugin is turned on. A person may keep it for themselves alone,
+    so this row passes either way; it says which, and how to share it."""
+    if plugin_enabled_for_project(target):
+        return True, (f"{SETTINGS.as_posix()} turns the plugin on for this project "
+                      "(each teammate runs the install command once)")
+    return True, (f"this project's {SETTINGS.as_posix()} does not turn the plugin on, so it "
+                  "guards only the people who have it from elsewhere (their own install, or "
+                  "their organization). To make it part of the project, run here: "
+                  f"{PLUGIN_PROJECT_INSTALL}")
+
+
+def _plugin_settings_paths(target: Path) -> tuple[str, ...]:
+    """settings.json belongs in the setup commit when it is what turns the plugin on."""
+    return (SETTINGS.as_posix(),) if plugin_enabled_for_project(target) else ()
 
 
 def source_version() -> str:
@@ -904,6 +965,7 @@ def seed_user_catalog(path: Path | None = None) -> str:
 def check(target: Path, sandbox: bool = False) -> list[tuple[bool, str]]:
     rows = [((target / c).exists(), str(c)) for c in COMPONENTS]
     rows.append(((target / HOOK_DIR / "run.sh").is_file(), f"{HOOK_DIR}/run.sh"))
+    rows.append(legacy_section_row(target))
 
     path = target / SETTINGS
     hooks_ok = deny_ok = matcher_ok = failure_ok = False
@@ -938,7 +1000,7 @@ def check(target: Path, sandbox: bool = False) -> list[tuple[bool, str]]:
         deny_ok = all(
             r in settings.get("permissions", {}).get("deny", []) for r in _guard_settings()[1]
         )
-    rows.append((hooks_ok, f"{SETTINGS} registers the three hooks via run.sh"))
+    rows.append((hooks_ok, f"{SETTINGS} registers the guard's hooks via run.sh"))
     rows.append((matcher_ok, f"{SETTINGS} runs the guard on {GATE_MATCHER.replace('|', ' and ')} "
                  "commands" + ("" if matcher_ok or not hooks_ok else
                                "; re-run the installer, which widens the matcher")))
@@ -970,11 +1032,6 @@ def check(target: Path, sandbox: bool = False) -> list[tuple[bool, str]]:
     else:
         rows.append((True, f"{SETTINGS} sandbox off (opt in with --sandbox)"))
 
-    claude_md = target / "CLAUDE.md"
-    rows.append((
-        claude_md.exists() and CLAUDE_MD_HEADING in claude_md.read_text(encoding="utf-8"),
-        f"CLAUDE.md has {CLAUDE_MD_HEADING}",
-    ))
     for name in ("vetted.json", "declined.json"):
         rows.append(((target / STATE_DIR / name).is_file(), str(STATE_DIR / name)))
 
@@ -1101,15 +1158,8 @@ def uninstall(target: Path) -> list[str]:
             shutil.rmtree(reports)
         changed.append(f"cleared  {STATE_DIR} (kept vetted.json, declined.json, mode.json)")
 
-    claude_md = target / "CLAUDE.md"
-    if claude_md.exists():
-        text = claude_md.read_text(encoding="utf-8")
-        if CLAUDE_MD_HEADING in text:
-            start = text.find(CLAUDE_MD_HEADING)
-            end = text.find("\n## ", start + len(CLAUDE_MD_HEADING))
-            cut = text[:start].rstrip() + ("\n\n" + text[end + 1:] if end >= 0 else "\n")
-            claude_md.write_text(cut, encoding="utf-8", newline="\n")
-            changed.append(f"removed  CLAUDE.md {CLAUDE_MD_HEADING}")
+    # Only a section the guard wrote; a `## Packages` of the developer's own stays.
+    changed += remove_legacy_section(target)
 
     gitignore = target / ".gitignore"
     if gitignore.exists():
@@ -1139,11 +1189,11 @@ def uninstall(target: Path) -> list[str]:
 STATE_PATHS = tuple(p.as_posix() for p in (
     STATE_DIR / "vetted.json", STATE_DIR / "declined.json", STATE_DIR / "reports" / ".gitignore"))
 # --plugin: the project state; a migration also removes the file install and edits settings.json.
-PLUGIN_PATHS = (*STATE_PATHS, "CLAUDE.md", ".gitignore")
+PLUGIN_PATHS = (*STATE_PATHS, ".gitignore")
 MIGRATED_PATHS = (*(c.as_posix() for c in COMPONENTS), SETTINGS.as_posix())
 # The file install, fresh or upgraded. Every path is on disk after it.
 INSTALL_PATHS = (*(c.as_posix() for c in COMPONENTS), SETTINGS.as_posix(), *STATE_PATHS,
-                 "CLAUDE.md", ".gitignore", ".gitattributes")
+                 ".gitignore", ".gitattributes")
 GIT_ADD = "git add " + " ".join(INSTALL_PATHS)
 # How to run this file, as install.sh and run.sh (the plugin's pg-run) run it: the guard
 # needs uv anyway, and the python3 of a stock Mac is 3.9, below the floor. The printed
@@ -1184,7 +1234,8 @@ def _settings_or_empty(target: Path) -> dict:
         return {}
 
 
-def _next_steps(target: Path, sandboxed: bool, upgraded: bool = False) -> list[str]:
+def _next_steps(target: Path, sandboxed: bool, upgraded: bool = False,
+                extra_paths: tuple[str, ...] = ()) -> list[str]:
     """What the person who ran the installer does next, in order."""
     lines = ["", f"Package Guard {'updated' if upgraded else 'installed'} in {target}: "
              f"{source_version()}", ""]
@@ -1208,7 +1259,8 @@ def _next_steps(target: Path, sandboxed: bool, upgraded: bool = False) -> list[s
         f"  {step}. Commit the {'update' if upgraded else 'guard'}, so teammates who "
         f"{'pull' if upgraded else 'clone the repo'} get it:",
         *(f"       {line}" for line in _commit_lines(
-            target, INSTALL_PATHS, "Update Package Guard" if upgraded else "Add Package Guard")),
+            target, (*INSTALL_PATHS, *extra_paths),
+            "Update Package Guard" if upgraded else "Add Package Guard")),
         f"  {step + 1}. Start Claude Code here (restart it if it is open) and run /hooks:",
         "       PreToolUse -> Bash must be listed.",
         f"  {step + 2}. Ask Claude to add a package. You approve each new package once,",
@@ -1271,7 +1323,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 0 if all(ok for ok, _ in rows) else 1
             migrating = has_file_install(target)
             note = preexisting_note(target)
-            for line in install_plugin(target):
+            plugin_changed = install_plugin(target)
+            for line in plugin_changed:
                 print(line)
             if note:
                 print(note)
@@ -1288,11 +1341,19 @@ def main(argv: list[str] | None = None) -> int:
             if Path.cwd().resolve() != target:
                 print(f"  cd {shlex.quote(str(target))}")
             paths = (*MIGRATED_PATHS, *PLUGIN_PATHS) if migrating else PLUGIN_PATHS
+            paths = (*paths, *_claude_md_paths(plugin_changed))
+            paths = (*dict.fromkeys((*paths, *_plugin_settings_paths(target))),)
             for line in _commit_lines(target, paths, "Move Package Guard to the plugin" if migrating
                                       else "Set up Package Guard"):
                 print(f"  {line}")
             if migrating:
                 print("Restart Claude Code so the old hooks unload.")
+            if not plugin_enabled_for_project(target):
+                print("")
+                print("This project's settings do not turn the plugin on: a teammate who clones")
+                print("it has no guard unless they have the plugin from elsewhere. To make it part")
+                print("of the project, run here, then commit .claude/settings.json:")
+                print(f"  {PLUGIN_PROJECT_INSTALL}")
             return 0
         if args.check:
             rows = check(target, args.sandbox)
@@ -1328,7 +1389,7 @@ def main(argv: list[str] | None = None) -> int:
         if not supported:
             print(f"{'note' if supported is None else 'WARNING'}  {said}")
         for line in _next_steps(target, args.sandbox or _sandbox_present(_settings_or_empty(target)),
-                                upgraded):
+                                upgraded, _claude_md_paths(changed)):
             print(line)
         if seed_error is not None:
             print(f"install.py: the user catalog was not seeded ({seed_error}); "

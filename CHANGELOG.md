@@ -1,5 +1,37 @@
 # Release notes
 
+## v1.12.11
+
+Package Guard no longer writes into your `CLAUDE.md`.
+
+**Changed.** Earlier versions added a `## Packages` section to your project's
+`CLAUDE.md`. That file is yours, so the guard now leaves it alone, and it never
+writes `AGENTS.md` either. Claude learns how to work with the guard from the
+guard's own skill. When you next run the installer or `/package-guard:setup`,
+it removes the old section if nobody has changed it. If you have edited the
+section, it stays, and the output tells you so. The gate itself is unchanged.
+
+**Changed.** The install command now ends with `--scope project` and is run
+inside your project. It turns the plugin on for that project only, in the
+project's `.claude/settings.json`, which you commit. Each teammate runs the same
+command once. If you already installed the plugin for your whole machine, it
+keeps working, and nothing changes for you. `/package-guard:setup` tells you
+which of the two a project has.
+
+**Added.** At the start of each session, the guard tells Claude in one line
+whether it is on, warning only, or off.
+
+**Fixed.** On NixOS every review failed with a certificate error, so every
+install was refused. The guard now finds the system's certificates there. On
+any machine where it still cannot, the message says to set `SSL_CERT_FILE`.
+
+**Fixed.** With the plugin, Claude could give you a command to turn the guard
+down that did not exist. It now gives the command the guard itself prints.
+
+**Checked.** On a NixOS machine with Claude Code 2.1.341: a new install, an
+upgrade from v1.12.10, and a live session that added one package. Not checked
+on Windows.
+
 ## v1.12.10
 
 Fewer approval prompts when you open an old project for the first time.

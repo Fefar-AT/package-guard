@@ -24,7 +24,8 @@ approves itself.
 ## Install
 
 On a Frappe bench, the plugin is recommended too: read [FRAPPE.md](FRAPPE.md)
-first, then run setup at the bench root and start Claude there.
+first, install without `--scope project`, then run setup at the bench root and
+start Claude there.
 
 1. Install `uv`, once, from <https://docs.astral.sh/uv/>. You do not need to
    install Python: if it is missing, the plugin installs Python 3.11 by itself at
@@ -32,15 +33,24 @@ first, then run setup at the bench root and start Claude there.
    file edits, and tells you what to run.
 2. Use Claude Code v2.1.295 or newer. The plugin installs from v2.1.292, but before
    v2.1.295 a command goes through when the guard's own check cannot run.
-3. Install the plugin. The repository is public, so you do not need a GitHub
-   login:
+3. Install the plugin for your project. Run this inside the project folder. The
+   repository is public, so you do not need a GitHub login:
 
    ```bash
-   claude plugin install package-guard --marketplace Fefar-AT/package-guard
+   claude plugin install package-guard --marketplace Fefar-AT/package-guard --scope project
    ```
 
+   `--scope project` turns the plugin on in the project's own
+   `.claude/settings.json`, so the guard belongs to the project and stays out of
+   your other projects. Commit that file. Each teammate then runs the same
+   command once in their copy; until they do, their Claude Code has no guard
+   there, and it does not warn them. To guard every project on your machine
+   instead, leave `--scope project` out.
+
 4. In each project, run `/package-guard:setup`. Claude shows you a command. Run it
-   yourself by typing it with a `!` in front.
+   yourself by typing it with a `!` in front. It adds the approval records
+   and a few `.gitignore` lines. It writes nothing into your `CLAUDE.md` or
+   `AGENTS.md`.
 
 Are you in an organization? Your Owner may have synced the plugin to you already.
 If so, skip step 3. See [Team members](DETAILS.md#team-members).

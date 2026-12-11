@@ -475,6 +475,22 @@ own reputation facts instead.
 - describe any package as "safe". The guard checked evidence; it did not
   establish safety.
 
+**These hold for the whole session**, whether or not a package command is in
+front of you. Never: hand-edit `package.json` / `pyproject.toml` / lockfiles to
+add a dependency (a Frappe custom app declares its own in its `pyproject.toml`,
+and `bench setup requirements` reviews them), use a package manager other than
+`npm`/`npx`, `pip`, `uv`, `pnpm`, `bun` or Yarn Berry 4.14+ (`pipx`, `poetry`,
+`conda`, `corepack` and Yarn Plug'n'Play are refused; Yarn Classic and `bench`
+are gated), wrap installs in `sh -c`/`eval`, use any other installer or wrapper
+to get packages onto disk, or edit anything under
+`.claude/hooks/package_guard/` or `.claude/package-guard/`; with the plugin,
+do not disable or uninstall the `package-guard` plugin either.
+
+**A denial that is not Package Guard's.** Package Guard is the only gate in this
+project that this protocol speaks for. If a Bash denial does not start with
+`PACKAGE_GUARD_`, it did not come from this project's guard: tell the user and
+stop. Do not look for another way to run the command.
+
 **A Frappe bench's environment belongs to the user.** A bench is `test` (several
 developers may share it) unless the user declared it `dev` (theirs alone, such as
 an sbx VM); `cli.py env` shows which. In `test` you run no `bench` or frappe
@@ -499,10 +515,12 @@ and only for a bench that is theirs alone. No mode changes any of this.
 user asks. You may run `cli.py status` and `cli.py on [--team]` (the older
 `cli.py mode` and `cli.py mode enforce [--project]` still work). `warn` and
 `off` from you are refused (`PACKAGE_GUARD_MODE_HUMAN_ONLY`) and need a
-terminal: when the user wants the guard down, give them the short
-`sh .claude/hooks/package_guard/pg off` or `pg warn` command from the denial (it
-asks them for a reason), to run in a separate terminal window in the project
-folder, not with `!`. Never run `pg` yourself; it is refused. In `warn`, a refusal arrives as a warning and the
+terminal: when the user wants the guard down, give them the command exactly
+as the denial prints it (a short `pg off` or `pg warn` in a file install, the
+full `cli.py` form with the plugin; it asks them for a reason), to run in a
+separate terminal window in the project folder, not with `!`. Do not write the
+command from memory: its path differs between installs. Never run `pg`
+yourself; it is refused. In `warn`, a refusal arrives as a warning and the
 user's own permission prompt still decides; follow this protocol anyway. When
 `enforce` returns, packages that arrived while it was down become open
 findings; handle them like any other.

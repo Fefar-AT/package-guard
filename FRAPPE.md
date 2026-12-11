@@ -18,7 +18,10 @@ For a developer on a Frappe or ERPNext bench. Full reference: [DETAILS](DETAILS.
 One install per bench, never both: with two guards, approvals never complete.
 
 - **The plugin, recommended.** Install it as in the [README](README.md#install),
-  then run `/package-guard:setup` at the bench root. Live Claude sessions ran
+  but leave `--scope project` out of the command, so the plugin is on for your
+  whole machine: a session started in `apps/<app>` is then guarded too, which a
+  project-only install at the bench root does not give you. Then run
+  `/package-guard:setup` at the bench root. Live Claude sessions ran
   with it on a real bench, in `test` and in `dev`; replayed command by command,
   it decided as the file install did
   ([what ran](DETAILS.md#versions-with-this-release)); and only it guards a session
