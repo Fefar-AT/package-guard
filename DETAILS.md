@@ -1339,11 +1339,14 @@ commands confuse Claude and can let packages through the other one's path.
   have those packages reviewed, ask Claude to run the project's install command
   (`npm ci`, `uv sync`, `pip install -r requirements.txt`).
 - **Many packages take several prompts.** Claude Code shows 10 lines of an
-  approval prompt, so the guard asks about as many packages as fit: about 12
-  recommended ones, fewer when a package has a note under it. When Claude asks
-  for more than fit, the guard gives it the groups that do. A package that needs
-  your decision or is NOT recommended still gets a prompt of its own. A teammate
-  who clones the project afterwards gets none.
+  approval prompt, so the guard asks about as many packages as fit: up to 12
+  recommended ones, fewer when packages have different notes under them.
+  Packages with the same note share it: "Each of:", their names side by side,
+  and the note once below. When Claude asks for more than fit, the guard gives
+  it the groups that do. Recommended packages, packages that need your decision
+  and each package that is NOT recommended are asked on separate prompts. A
+  project with 36 packages takes about 7 prompts. A teammate who clones the
+  project afterwards gets none.
 - **A deprecated version is marked NOT recommended, even when that is its only
   flag.** All of ESLint 9 is deprecated, for example. npm installs a whole
   `package.json` or nothing, so such a project needs you to approve that version
@@ -1356,11 +1359,14 @@ commands confuse Claude and can let packages through the other one's path.
 - **The fix the guard names clears the serious advisories.** A newer version may
   be needed to clear the moderate ones, and an advisory with no fixed version is
   not listed as fixable. The vetter's report says what is still open.
-- **Some prompt notes are cautious to a fault.** A package whose name contains a
-  popular one (`@iconify/react`) can be labelled a possible typosquat while the
-  vetter recommends it. A package hosted outside GitHub can read "source
-  repository could not be confirmed". Read the vetter's summary above the
-  prompt.
+- **Some prompt notes are cautious to a fault.** A scoped package named after a
+  popular one (`@someone/react`) is labelled a possible typosquat until it has
+  100,000 downloads a week of its own. A package hosted outside GitHub, or one
+  whose repository was reorganised and has no release tag for your version, can
+  read "source repository could not be confirmed". A package published by its
+  project's release account, when that account is not listed as a maintainer
+  and the release is not signed, needs your decision. Read the vetter's summary
+  above the prompt.
 - **`npx` of a tool that is already installed opens a review.** `npx tsc` or
   `npx eslint` is read as a request to fetch that name from the registry. Ask
   Claude to use the project's script (`npm run lint`) or `npx --no-install`.

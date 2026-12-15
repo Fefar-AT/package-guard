@@ -107,12 +107,29 @@ def _label(identity: dict) -> str:
 # review-time evidence is printed and labelled as such.
 _SHOW_REFRESH_SECONDS = 60.0
 _SHOW_WORKERS = 8
+# `reconcile` opens its reviews one after another and records a review only
+# when it ends, so each review gets a mark of its own this far ahead: the waits
+# of its calls for a paced npm endpoint and after an HTTP 429
+# (vetting._request_json) start only while they end before it. A turn at npm's
+# download counts is at most one window of 60 s away, so the mark cuts no wait
+# for a turn. The mark stops waits, not requests: after the last wait a review
+# still makes up to five single sends (three repository manifests, the search,
+# the bulk count), each of TIMEOUT_SECONDS at most. So a review under a limit
+# that never lifts ends at about 72 s when requests answer promptly, and at
+# 80 + 5 x 8 = 120 s, the two minutes a Bash tool call gets by default, only
+# when every one of those takes its whole timeout. The hook's own budget for a
+# whole batch is longer than that and is not used here.
+_RECONCILE_REVIEW_SECONDS = 80.0
 
 
 def _refresh(reports) -> dict:
     """review_id -> a fresh vetting.gather() result, or None when it failed."""
     if not reports:
         return {}
+    # No call waits for a paced endpoint or after an HTTP 429 past this budget
+    # (vetting._wait_fits): a thread left behind at the deadline is joined when
+    # the process exits, and it must not be asleep then.
+    vetting.set_retry_deadline(time.monotonic() + _SHOW_REFRESH_SECONDS)
 
     def fetch(report):
         identity = report["resolved_identity"]
@@ -440,6 +457,7 @@ def _reconcile_disk(root) -> int:
         print("Nothing unreviewed on disk.")
         return 0
 
+    import hook as pg_hook
     ids, blocked = [], []
     for finding in result.findings:
         identity = {k: finding[k] for k in ("ecosystem", "name", "version", "registry")}
@@ -461,6 +479,10 @@ def _reconcile_disk(root) -> int:
                 f"(found on disk in {finding['source']})",
                 "npm" if identity["ecosystem"] == "npm" else "pypi",
             )
+            # A mark for this review alone (_RECONCILE_REVIEW_SECONDS): without
+            # one a registry whose limit does not lift cost every package its
+            # full wait.
+            vetting.set_retry_deadline(time.monotonic() + _RECONCILE_REVIEW_SECONDS)
             report = vetting.create_review(request, root, session_id=None)
             review_id = report["review_id"]
             disk_guard.record_review(root, identity, review_id)
@@ -479,7 +501,6 @@ def _reconcile_disk(root) -> int:
     if ids:
         # The hook's own split and order, so every command printed here is one
         # approve accepts: recommended ids first, then the decision ids.
-        import hook as pg_hook
         established, unresolved, lookalikes = [], [], []
         for rid in ids:
             try:

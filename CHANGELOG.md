@@ -1,5 +1,38 @@
 # Release notes
 
+## v1.12.12
+
+Fewer approval prompts in a project that already has many packages.
+
+**Changed.** Setting the guard up in an existing project meant answering a long
+run of prompts: 14 for a project with 36 packages. The same project now takes
+6. Every package is still shown to you before it installs, and nothing
+installs without your yes.
+
+- Packages with the same note share one block: "Each of:", their names side by
+  side, and the note once below. Three packages published by the same
+  release account are one prompt, not three.
+- A note that was written three ways under one package is written once.
+- Twelve packages with long names now fit one prompt. They were split in two.
+
+**Fixed.** Three checks marked well-known packages as needing your decision.
+
+- A version you pinned a while ago could read "source repository could not be
+  confirmed" because the project has since reorganised its repository
+  (TypeScript, react-router-dom). The guard now also looks at the repository as
+  it was when that version was released.
+- A scoped package named after its framework (`@iconify/react`) was called a
+  possible typosquat of the framework (`react`). It no longer is when it has
+  100,000 downloads a week of its own. A little-used one still is.
+- In a project with many npm packages, most of them could read "weekly
+  downloads unavailable" or "near-name check unavailable" and were sent for
+  research. The npm registry answers only so many requests a minute, and the
+  guard asked faster than that. It now keeps to npm's limits and asks again
+  when npm tells it to wait. A large project takes longer to review for it: a
+  command that follows another at once can take about a minute. If npm still
+  has not answered when you approve, Claude is told to run the same approve
+  again a minute later. Nothing is approved until the checks have been made.
+
 ## v1.12.11
 
 Package Guard no longer writes into your `CLAUDE.md`.

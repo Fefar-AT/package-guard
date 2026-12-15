@@ -126,7 +126,9 @@ This project runs a Package Guard hook on every Bash command. Any `npm`, `npx`,
      `tail`, `wc` or `jq` (`cli.py baseline list | tail`); run `status` and
      `env` alone, and nothing may come before a guard command, not even `cd`.
      One approve takes at most 12 ids. With more, run one approve per group
-     of 12, one after another, each as its own command.
+     of 12, one after another, each as its own command. Never make the groups
+     smaller yourself: every extra approve is one more prompt for the user. If
+     a prompt would be too tall, the guard refuses and names the groups to run.
    - **Then the `NEEDS_HUMAN_REVIEW` ids, in a separate approve.** After the
      one-line-per-package message above, run ONE approve command with every
      `NEEDS_HUMAN_REVIEW` id together, the same way. Do not wait for a reply

@@ -76,6 +76,9 @@ ESTABLISHED_MIN_WEEKLY_DOWNLOADS = 10_000
 # A name one edit from a package with this many times its downloads is the
 # lookalike shape (the vetter's D2 rule, computed here).
 LOOKALIKE_DOWNLOAD_RATIO = 100
+# A scoped npm name with this many weekly downloads of its own is not called a
+# lookalike of its unscoped base name (`_lookalike`).
+SCOPED_NAME_MIN_WEEKLY_DOWNLOADS = 100_000
 NEAR_NAME_SEARCH_SIZE = 20
 # The bulk downloads endpoint takes at most 128 names; searched neighbours
 # come first, then the enumerated mutations.
@@ -151,12 +154,13 @@ _LICENSE_NAMES = {
 # The longest display string the report keeps.
 _LICENSE_DISPLAY_MAX = 80
 # Calls the reputation step can add to one review. npm: downloads (1), the
-# repository manifest (up to 2), the near-name search (1) and the neighbours'
-# downloads in one bulk call (1). PyPI: the top list (1, once per process)
-# and the repository build files (up to 3: pyproject.toml, then setup.cfg and
-# setup.py). hook._REVIEW_CALLS carries the per-review total the review budget
-# bounds; PyPI's three mandatory calls plus four fit under the same seven.
-REPUTATION_CALLS = 5
+# repository manifest (up to 2 on the default branch and 1 at the release
+# tag), the near-name search (1) and the neighbours' downloads in one bulk
+# call (1). PyPI: the top list (1, once per process) and the repository build
+# files (up to 3: pyproject.toml, then setup.cfg and setup.py).
+# hook._REVIEW_CALLS carries the per-review total the review budget bounds;
+# PyPI's three mandatory calls plus four fit under the same eight.
+REPUTATION_CALLS = 6
 _SAFE_SEGMENT = re.compile(r"[A-Za-z0-9_.-]+")
 _SAFE_PATH = re.compile(r"[A-Za-z0-9_./@-]+")
 _NPM_UNSCOPED = re.compile(r"[a-z0-9][a-z0-9._-]*")
@@ -304,8 +308,229 @@ def _declared_length(response) -> int | None:
         return None
 
 
+# npm limits two endpoints per client address and answers a call over the limit
+# with HTTP 429. Measured: the search endpoint takes about 10 calls in 10
+# seconds and the downloads endpoint 40 in a minute, a refused call is not
+# counted against either, and the answer's Retry-After is 0. One npm review
+# makes one search call and two downloads calls, and the hook runs eight
+# reviews at a time, so a project with a dozen npm packages went over both
+# limits; every refused check left a sound package unresolved and sent it to
+# the vetter. Calls to these endpoints are paced for the whole process: at most
+# this many in the endpoint's window.
+NPM_SEARCH_CALLS_PER_WINDOW = 8
+NPM_SEARCH_WINDOW_SECONDS = 10.0
+NPM_DOWNLOADS_CALLS_PER_WINDOW = 40
+NPM_DOWNLOADS_WINDOW_SECONDS = 60.0
+# A call answered with HTTP 429 waits and is sent again. A paced endpoint's
+# limit is known, so the wait is the time one call takes at its sustained rate
+# (window / calls), calls then go to it one at a time at that rate for one
+# window, and a call keeps trying while its waits fit. For any other provider
+# the wait is RATE_LIMIT_WAIT_SECONDS, the other calls to that host are held
+# meanwhile, and the call is sent at most RATE_LIMIT_ATTEMPTS times. A
+# Retry-After that names 1 to RATE_LIMIT_MAX_RETRY_AFTER_SECONDS whole seconds
+# is the wait. One that names more is a wait the guard does not make: the call
+# is not sent again.
+RATE_LIMIT_WAIT_SECONDS = 3.0
+RATE_LIMIT_ATTEMPTS = 3
+RATE_LIMIT_MAX_RETRY_AFTER_SECONDS = 30
+# One call waits at most this long in all, for its turn and after 429s
+# together: two windows of the slower endpoint. A deadline
+# (`set_retry_deadline`) bounds every wait as well. And the wait is paid once
+# while the limit stays: when a call to an endpoint has ended in a 429 for
+# good, the later calls to that endpoint in this process are sent once, with
+# no wait and no second send, until one of them is answered.
+RATE_LIMIT_MAX_WAIT_SECONDS = 120.0
+_PACED_ENDPOINTS = (
+    (NPM_SEARCH_URL, NPM_SEARCH_CALLS_PER_WINDOW, NPM_SEARCH_WINDOW_SECONDS),
+    (NPM_DOWNLOADS_URL, NPM_DOWNLOADS_CALLS_PER_WINDOW, NPM_DOWNLOADS_WINDOW_SECONDS),
+)
+# The clock and the sleep of the pacing below, named so a test can replace them.
+_clock = time.monotonic
+_sleep = time.sleep
+
+
+def _endpoint(url: str) -> tuple:
+    """`(key, calls, window)`: the paced endpoint `url` belongs to with its calls
+    per window, or its host with None for both. The key is what an HTTP 429 holds."""
+    for prefix, calls, window in _PACED_ENDPOINTS:
+        if url.startswith(prefix):
+            return prefix, calls, window
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}", None, None
+
+
+class _Pacer:
+    """When each endpoint was called, until when it is held, and whether it is slowed.
+
+    One per process, shared by the review threads. `_sent` holds the times of
+    the calls counted in an endpoint's window; a refused call is taken out
+    again, as the far side does not count it. `_held` is the time before which
+    no call goes. `_slow` is the time until which calls go one at a time.
+    `_spent` holds the endpoints whose limit did not lift for one call: a limit
+    that stays would otherwise cost every later call the same full wait. An
+    endpoint leaves it when a call to it is answered.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._sent = {}
+        self._held = {}
+        self._slow = {}
+        self._spent = set()
+
+    def turn(self, key: str, calls, window, now: float) -> float:
+        """0.0 when a call may go now, and it is counted; else the seconds until one may."""
+        with self._lock:
+            ready = self._held.get(key, now)
+            if calls:
+                sent = self._sent.setdefault(key, [])
+                while sent and sent[0] <= now - window:
+                    del sent[0]
+                if len(sent) >= calls:
+                    ready = max(ready, sent[len(sent) - calls] + window)
+            if ready > now:
+                return ready - now
+            if calls:
+                sent.append(now)
+                if now < self._slow.get(key, now):
+                    self._held[key] = now + window / calls
+            return 0.0
+
+    def count(self, key: str, calls, now: float) -> None:
+        """A call that goes without its turn, because the wait did not fit."""
+        if calls:
+            with self._lock:
+                self._sent.setdefault(key, []).append(now)
+
+    def refused(self, key: str, calls, window, sent_at: float, now: float, wait: float) -> None:
+        """The call counted at `sent_at` was answered with HTTP 429: nothing goes
+        to the endpoint for `wait`, and a paced one is slowed for one window."""
+        with self._lock:
+            self._held[key] = max(self._held.get(key, now), now + wait)
+            if calls:
+                self._slow[key] = now + window
+                if sent_at in self._sent.get(key, ()):
+                    self._sent[key].remove(sent_at)
+
+    def uncount(self, key: str, sent_at: float) -> None:
+        """The call counted at `sent_at` was refused and is not sent again: it is
+        taken out of the window, as the far side does not count it."""
+        with self._lock:
+            if sent_at in self._sent.get(key, ()):
+                self._sent[key].remove(sent_at)
+
+    def give_up(self, key: str) -> None:
+        """A call to the endpoint ended in HTTP 429 for good."""
+        with self._lock:
+            self._spent.add(key)
+
+    def gave_up(self, key: str) -> bool:
+        with self._lock:
+            return key in self._spent
+
+    def answered(self, key: str) -> None:
+        """A call to the endpoint was answered: its limit has lifted, so the
+        calls after this one wait for their turn and after a 429 again."""
+        with self._lock:
+            self._spent.discard(key)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._sent.clear()
+            self._held.clear()
+            self._slow.clear()
+            self._spent.clear()
+
+
+_PACER = _Pacer()
+
+
+def _wait_fits(seconds: float, waited: float) -> bool:
+    """May a call wait `seconds` more, having waited `waited` already?
+
+    Never past RATE_LIMIT_MAX_WAIT_SECONDS in all. Under the hook's deadline
+    (`set_retry_deadline`) the wait and one whole request must also end before
+    it, the rule of `_retry_fits`: a wait spends time inside the review budget
+    and never after it.
+    """
+    if waited + seconds > RATE_LIMIT_MAX_WAIT_SECONDS:
+        return False
+    deadline = _retry_deadline
+    return deadline is None or _clock() + seconds + TIMEOUT_SECONDS <= deadline
+
+
+def _await_turn(key: str, calls, window, waited: float, again: bool = False) -> tuple:
+    """Wait for the endpoint to take one more call: `(waited, sent_at)`, the
+    seconds this call has waited in all and the time it is counted at.
+
+    A wait that does not fit is not made, and none is made for an endpoint a
+    call has given up on (`_Pacer.give_up`). A first send then goes at once, as
+    every call did before pacing, and is counted. A send after an HTTP 429
+    (`again`) is not made at all, and `sent_at` is None: a refused call sent
+    again with no wait would be refused again, as fast as the far side answers.
+    The call whose own wait did not fit records the give-up. One stopped by
+    another call's give-up records nothing: an answer that arrived meanwhile
+    has ended that give-up (`_Pacer.answered`).
+    """
+    while True:
+        now = _clock()
+        spent = _PACER.gave_up(key)
+        if spent and again:
+            return waited, None  # also a call that was asleep when another gave up
+        wait = _PACER.turn(key, calls, window, now)
+        if not wait:
+            return waited, now
+        if spent or not _wait_fits(wait, waited):
+            if again:
+                _PACER.give_up(key)
+                return waited, None
+            _PACER.count(key, calls, now)
+            return waited, now
+        _sleep(wait)
+        waited += wait
+
+
+def _retry_after_seconds(exc):
+    """The whole seconds a 429's Retry-After names, or None: no header, a date,
+    a fraction, a sign. A number too long to be a time counts as over the maximum."""
+    try:
+        value = exc.headers.get("Retry-After")
+    except AttributeError:  # an HTTPError built with no headers
+        return None
+    text = value.strip() if isinstance(value, str) else ""
+    if not (text.isascii() and text.isdigit()):
+        return None
+    return int(text) if len(text) <= 9 else RATE_LIMIT_MAX_RETRY_AFTER_SECONDS + 1
+
+
+def _rate_limit_wait(exc, calls, window):
+    """The seconds to wait after an HTTP 429, or None when the call is not to
+    be sent again.
+
+    A Retry-After of 1 to RATE_LIMIT_MAX_RETRY_AFTER_SECONDS is the wait. One
+    that names more is None: the far side asked for a wait the guard does not
+    make, and asking sooner is what it said not to do. Anything else in the
+    header (npm sends 0) is not used, and the wait is one call's time at a
+    paced endpoint's own rate, or the fixed wait.
+    """
+    named = _retry_after_seconds(exc)
+    if named is not None and named > RATE_LIMIT_MAX_RETRY_AFTER_SECONDS:
+        return None
+    if named:
+        return float(named)
+    return window / calls if calls else RATE_LIMIT_WAIT_SECONDS
+
+
 def _request_json(url: str, data=None):
-    """HTTPS GET/POST returning parsed JSON. 404 returns None."""
+    """HTTPS GET/POST returning parsed JSON. 404 returns None.
+
+    A call to a paced endpoint waits for its turn, and a call answered with
+    HTTP 429 is sent again after a wait (`_await_turn`, `_rate_limit_wait`):
+    at a paced endpoint while its waits fit, elsewhere RATE_LIMIT_ATTEMPTS
+    sends at most. Once a call to an endpoint has ended in a 429, the later
+    calls to it are sent once (`_Pacer.give_up`), until the endpoint answers
+    one of them (`_Pacer.answered`).
+    """
     if not url.startswith("https://"):
         raise ProviderError(f"refusing non-HTTPS provider URL: {url}")
     body = None
@@ -313,26 +538,62 @@ def _request_json(url: str, data=None):
     if data is not None:
         body = json.dumps(data).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(url, data=body, headers=headers)
-    try:
-        with _OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
-            # A declared length over the cap is refused before the body is
-            # read: the 68 MB packument of @prisma/client took 95 s to read.
-            declared = _declared_length(response)
-            if declared is not None and declared > MAX_BODY_BYTES:
-                raise ResponseTooLarge(f"{url}: response of {declared} bytes exceeds the "
-                                       f"{MAX_BODY_BYTES}-byte limit")
-            raw = response.read(MAX_BODY_BYTES + 1)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return None
-        raise ProviderError(f"{url}: HTTP {exc.code}")
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        if _transient(exc):
-            raise TransientProviderError(f"{url}: {exc}")
-        if isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError):
-            raise ProviderError(f"{url}: {exc} ({_CERT_HINT})")
-        raise ProviderError(f"{url}: {exc}")
+    key, calls, window = _endpoint(url)
+    waited, sends = 0.0, 0
+    while True:
+        waited, sent_at = _await_turn(key, calls, window, waited, again=sends > 0)
+        if sent_at is None:
+            raise ProviderError(f"{url}: HTTP 429")
+        sends += 1
+        # A new Request for every send, never one opened twice. An opener's
+        # handlers change the Request they are given (`ProxyHandler` calls
+        # `Request.set_proxy`): behind an HTTPS proxy a second open of the same
+        # object sends the whole URL as its request line, and a third goes
+        # through the plain-HTTP handler, unencrypted.
+        request = urllib.request.Request(url, data=body, headers=headers)
+        try:
+            with _OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
+                # A declared length over the cap is refused before the body is
+                # read: the 68 MB packument of @prisma/client took 95 s to read.
+                declared = _declared_length(response)
+                if declared is not None and declared > MAX_BODY_BYTES:
+                    raise ResponseTooLarge(f"{url}: response of {declared} bytes exceeds the "
+                                           f"{MAX_BODY_BYTES}-byte limit")
+                raw = response.read(MAX_BODY_BYTES + 1)
+            # The endpoint answered, so a give-up recorded for it is over.
+            _PACER.answered(key)
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                _PACER.answered(key)  # "no such document" is an answer too
+                return None
+            wait, spent = None, _PACER.gave_up(key)
+            if exc.code == 429 and not spent and (calls or sends < RATE_LIMIT_ATTEMPTS):
+                wait = _rate_limit_wait(exc, calls, window)
+            if wait is None or not _wait_fits(wait, waited):
+                if exc.code == 429:
+                    # The refused send is not counted, here as at the far side:
+                    # when the limit lifts, the window holds only answered calls.
+                    _PACER.uncount(key, sent_at)
+                    # This call's waits are used up, or the far side named a wait
+                    # the guard does not make. The limit has not lifted for this
+                    # call, so the calls after it do not wait for it either. A
+                    # call refused while the endpoint was given up on already
+                    # records nothing, as in `_await_turn`.
+                    if not spent:
+                        _PACER.give_up(key)
+                raise ProviderError(f"{url}: HTTP {exc.code}")
+            # The endpoint said to slow down: nothing goes to it until this call's
+            # wait is over, and the next turn of the loop makes that wait. The
+            # refused answer is closed first, not left open through the wait.
+            exc.close()
+            _PACER.refused(key, calls, window, sent_at, _clock(), wait)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if _transient(exc):
+                raise TransientProviderError(f"{url}: {exc}")
+            if isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError):
+                raise ProviderError(f"{url}: {exc} ({_CERT_HINT})")
+            raise ProviderError(f"{url}: {exc}")
     if len(raw) > MAX_BODY_BYTES:
         raise ResponseTooLarge(f"{url}: response exceeds the {MAX_BODY_BYTES}-byte limit")
     try:
@@ -352,12 +613,14 @@ def _request_json(url: str, data=None):
 
 
 # A mandatory provider call (the registry documents and OSV) is retried once
-# after a timeout or a connection reset, never after an HTTP status. The hook
-# sets the deadline (`set_retry_deadline`): a retry starts only when the
-# backoff and one more full request still end before it, so every retry is
-# over before the review deadline and the hook's budget arithmetic is
-# unchanged. With no deadline set (a CLI process, outside any hook) the one
-# retry is always allowed.
+# after a timeout or a connection reset. An HTTP status is not this retry's
+# business: a 429 is waited out inside `_request_json`, for every call, and no
+# other status is sent again. The hook sets the deadline
+# (`set_retry_deadline`): a retry starts only when the backoff and one more
+# full request still end before it, so every retry is over before the review
+# deadline and the hook's budget arithmetic is unchanged. Outside the hook,
+# `cli.py show`, `cli.py reconcile` and the baseline plan set a deadline of
+# their own. With none set (any other CLI call) the one retry is always allowed.
 RETRY_BACKOFF_SECONDS = 1.0
 _retry_deadline = None
 
@@ -1369,7 +1632,7 @@ def _workspace_path(root_manifest, name: str) -> str | None:
     return None
 
 
-def _manifest_names_package(name: str, repository) -> dict:
+def _manifest_names_package(name: str, repository, version=None) -> dict:
     """Does a package.json in the declared repository name this package?
 
     `{"url", "names_package"}`. True when a manifest names it. False only when
@@ -1378,11 +1641,13 @@ def _manifest_names_package(name: str, repository) -> dict:
     the paths tried, or a failed fetch. A `private` manifest is a workspace
     root or an unpublished build package, so its name says nothing either way.
 
-    At most two fetches. With a `repository.directory`, that manifest, then
-    the root. Without one, the root, then the one place the root points to:
-    its `workspaces` pattern, else `packages/<name>`; and when the repository
-    has no root manifest at all, `npm/<name>`, the layout of packages that
-    publish per-platform builds from one repository.
+    At most two fetches on the default branch. With a `repository.directory`,
+    that manifest, then the root. Without one, the root, then the one place the
+    root points to: its `workspaces` pattern, else `packages/<name>`; and when
+    the repository has no root manifest at all, `npm/<name>`, the layout of
+    packages that publish per-platform builds from one repository. When those
+    give no answer and `version` is known, the release tag is asked, one more
+    fetch (`_manifest_at_release_tag`).
     """
     located = _github_repo(_repository_from(repository), shorthand=True)
     if located is None:
@@ -1412,7 +1677,45 @@ def _manifest_names_package(name: str, repository) -> dict:
             path = _workspace_path(manifest, name) or f"packages/{base}/package.json"
     if other is not None:
         return {"url": other, "names_package": False}
-    return {"url": url, "names_package": None}
+    tagged = _manifest_at_release_tag(name, version, owner, repo, directory)
+    return {"url": tagged or url, "names_package": True if tagged else None}
+
+
+_TAG_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}")
+
+
+def _manifest_at_release_tag(name: str, version, owner: str, repo: str, directory) -> str | None:
+    """The URL of a manifest naming this package at the version's release tag, or None.
+
+    The default branch shows where a project is today. A version pinned years
+    ago may have been published from a layout that has since been moved, as
+    when a repository became a workspace or a package left it. The tag of the
+    release shows the repository as it was then. Asked only when the default
+    branch gave no answer, and only for a tag: a tag belongs to the declared
+    repository, while a bare commit id can also name a commit in someone
+    else's fork of it. It can only confirm: a tag that is missing, or names
+    something else, leaves the answer unknown.
+
+    One fetch, counted in REPUTATION_CALLS, at the place the registry's own
+    record points to. A package that declares a `repository.directory` lives
+    in a repository of several packages, which tag each one as
+    `<name>@<version>`; its manifest is read in that directory. A package
+    that declares none is the repository's own package, tagged `v<version>`,
+    with its manifest at the root.
+    """
+    if not isinstance(version, str) or not _TAG_VERSION.fullmatch(version):
+        return None
+    tag, path = ((f"{name}@{version}", f"{directory}/package.json") if directory
+                 else (f"v{version}", "package.json"))
+    url = f"{GITHUB_RAW_URL}/{owner}/{repo}/refs/tags/{urllib.parse.quote(tag, safe='')}/{path}"
+    try:
+        manifest = _request_json(url)
+    except ProviderError:
+        return None
+    # A published package is never `private`: a private manifest of that name is a
+    # workspace root or a build package that was never released under it.
+    return url if (isinstance(manifest, dict) and manifest.get("name") == name
+                   and manifest.get("private") is not True) else None
 
 
 def _edit_distance_le_one(a: str, b: str) -> bool:
@@ -1535,21 +1838,33 @@ def _near_names(name: str, own_downloads) -> tuple:
         {"name": n, "weekly_downloads": counts.get(n)}
         for n in neighbours if n in counts or not _NPM_UNSCOPED.fullmatch(n)
     ]
-    return near, _lookalike(near, own_downloads)
+    return near, _lookalike(near, own_downloads, name)
 
 
-def _lookalike(near: list, own_downloads) -> str | None:
+def _lookalike(near: list, own_downloads, name: str = "") -> str | None:
     """The neighbour with LOOKALIKE_DOWNLOAD_RATIO times this package's downloads, if any.
 
     No own count means no ratio: the neighbours are still reported, but a
     giant cannot be named against an unknown -- with a floor of 100 every
     neighbour of a package like `requests` would look like one. The missing
     count is already an unmet criterion of its own.
+
+    A scoped package with SCOPED_NAME_MIN_WEEKLY_DOWNLOADS of its own is not
+    measured against the name left when its scope is dropped: `@iconify/react`
+    is not a lookalike of `react`. Nearly every scope has a package named after
+    the framework it serves, and the giant's count would mark each of them for
+    ever. The other shapes, and a scoped name with few users, are judged as before.
+    The count filters noise and is no proof of good faith, since downloads can
+    be inflated: such a package is no longer approved alone as a lookalike, and
+    it still has to meet every other criterion of the tier or go to the vetter.
     """
     if not isinstance(own_downloads, int) or isinstance(own_downloads, bool):
         return None
     floor = LOOKALIKE_DOWNLOAD_RATIO * max(own_downloads, 1)
-    giants = [n for n in near if n["weekly_downloads"] is not None and n["weekly_downloads"] >= floor]
+    unscoped = name.split("/")[-1] if (name.startswith("@") and "/" in name
+                                       and own_downloads >= SCOPED_NAME_MIN_WEEKLY_DOWNLOADS) else None
+    giants = [n for n in near if n["weekly_downloads"] is not None and n["weekly_downloads"] >= floor
+              and n["name"] != unscoped]
     return max(giants, key=lambda n: n["weekly_downloads"])["name"] if giants else None
 
 
@@ -1625,7 +1940,7 @@ def _manifest_unmet(result: dict, unmet: list, manifest: dict) -> None:
 
 
 def _reputation_npm(name: str, evidence: dict, provenance, osv_ids: list, repository,
-                    continuity=None, read_manifest: bool = True) -> dict:
+                    continuity=None, read_manifest: bool = True, version=None) -> dict:
     """The deterministic reputation block for one npm identity.
 
     `tier` is `established` only when every criterion below holds; otherwise
@@ -1646,7 +1961,7 @@ def _reputation_npm(name: str, evidence: dict, provenance, osv_ids: list, reposi
     evidence["npm_weekly_downloads"] = downloads
     _downloads_floor(result, unmet, downloads, "the registry")
     if read_manifest:
-        _manifest_unmet(result, unmet, _manifest_names_package(name, repository))
+        _manifest_unmet(result, unmet, _manifest_names_package(name, repository, version))
     try:
         near, lookalike = _near_names(name, downloads)
         result["near_names"], result["lookalike_of"] = near, lookalike
@@ -1927,6 +2242,22 @@ def is_established(report: dict) -> bool:
     return isinstance(reputation, dict) and reputation.get("tier") == "established"
 
 
+# The unmet items that say a check was not made, as `_reputation_npm` and
+# `_reputation_pypi` word them: the provider call failed, so nothing was
+# learned for or against the package.
+_CHECK_UNAVAILABLE = re.compile(r"(?:weekly downloads|near-name check) unavailable \(")
+
+
+def only_unavailable(unmet) -> bool:
+    """True when every unmet item of a tier is a check that could not be made.
+
+    Such a tier did not hold, and nothing is approved on it; but no criterion
+    failed either, so asking again is the first thing to do, before the vetter.
+    """
+    return (isinstance(unmet, list) and bool(unmet)
+            and all(isinstance(item, str) and _CHECK_UNAVAILABLE.match(item) for item in unmet))
+
+
 def _apply_trust(reputation: dict, trust: dict, evidence: dict, risk_signals: list) -> None:
     """What a catalog result does to a tier it did not compute.
 
@@ -2136,8 +2467,9 @@ def suggest_build_pin(requirement: str, registry: str = "https://pypi.org"):
     The newest final release the requirement's range admits, then the
     cool-down of an unpinned request (`_cooled`): a release under
     FRESH_VERSION_DAYS old gives way to the newest settled one in the range.
-    One PyPI call, never retried; any failure is None and the denial says to
-    pin by hand.
+    One PyPI call, not retried after a timeout or a reset; an HTTP 429 is
+    waited out as for every call, inside the hook's deadline (`_request_json`).
+    Any failure is None and the denial says to pin by hand.
     """
     if not isinstance(requirement, str):
         return None
@@ -3868,7 +4200,7 @@ def gather(request, root=None, project=None, python=_FROM_PROJECT, environments=
                                                      continuity)
                 elif request.ecosystem == "npm":
                     reputation = _reputation_npm(request.display_name, evidence, provenance, ids, repository,
-                                                 continuity, read_manifest=history)
+                                                 continuity, read_manifest=history, version=version)
                 else:
                     reputation = _reputation_pypi(request.name, evidence, ids, repository, pypi_extra["yanked"])
             except _SHAPE_ERRORS as exc:

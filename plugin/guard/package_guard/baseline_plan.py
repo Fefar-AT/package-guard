@@ -168,24 +168,38 @@ class Seams:
         match = re.search(r"\d+\.\d+\.\d+", done.stdout)
         return match.group(0) if match else "unknown"
 
-    def _http_json(self, url):
+    def _vetting(self):
+        """The request module, with the plan's deadline as the mark its own waits end before.
+
+        A call answered with HTTP 429 waits and is sent again inside `vetting._request_json`, and so does
+        a mandatory call after a timeout. Those waits are admitted only when they end before the mark
+        (`vetting.set_retry_deadline`), so they spend the plan's time and never run past it. PlanDeadline
+        when the deadline has passed. No deadline set (outside `plan`): the mark is left as it is.
+        """
         import vetting
+        left = self.time_left()
+        if left is not None:
+            vetting.set_retry_deadline(vetting._clock() + left)
+        return vetting
+
+    def _http_json(self, url):
         for attempt in range(4):
-            self.time_left()
+            vetting = self._vetting()
             try:
                 return vetting._request_json(url)
             except vetting.ProviderError:
-                # A registry answers 502 under load; a plan is hundreds of calls.
+                # A registry answers 502 under load; a plan is hundreds of calls. A URL that keeps
+                # answering 429 is not asked twelve times for this: once `_request_json` has given up
+                # on a host, each later call to it is one send.
                 if attempt == 3:
                     raise
                 time.sleep(1.0 + attempt)
 
     def _osv_batch(self, ecosystem, pairs):
-        import vetting
-        return vetting.query_osv_batch(ecosystem, pairs)
+        return self._vetting().query_osv_batch(ecosystem, pairs)
 
     def _osv_vuln(self, vuln_id):
-        import vetting
+        vetting = self._vetting()
         data = vetting._request_json("https://api.osv.dev/v1/vulns/" + urllib.parse.quote(vuln_id, safe=""))
         if not isinstance(data, dict):
             return None
@@ -1164,6 +1178,7 @@ def plan(root, seams, app_dir=None, url=None, ref=None, base_ids=(), python_vers
         raise PlanError(DEADLINE_TEXT) from None
     finally:
         seams.deadline = None
+        vetting.set_retry_deadline(None)  # the mark `Seams._vetting` set for the plan's calls
         seams.cleanup()
 
 

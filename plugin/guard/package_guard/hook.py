@@ -2862,17 +2862,23 @@ _REVIEW_WORKERS = 8
 # _REVIEW_CALLS HTTPS calls of vetting.TIMEOUT_SECONDS (8s) each -- the
 # registry and OSV plus the reputation step's vetting.REPUTATION_CALLS -- and
 # the interpreter joins worker threads at exit, so the hook can outlive the
-# budget by one in-flight review (~56s). 150 + 56 + 56 leaves ~38s under the
-# 300s ceiling. The ceiling is the harness's, so the guard's own share is what
+# budget by one in-flight review (~64s). 150 + 64 + 56 leaves ~30s under the
+# 300s ceiling, and 10s under the watchdog below. The ceiling is the harness's, so the guard's own share is what
 # moves when a review grows more calls.
 #
 # A mandatory call retries once after a timeout or a reset
 # (vetting._mandatory_json), but only when the backoff and a whole second
 # request end within _REVIEW_BUDGET_SECONDS of evaluate()'s start, a mark no
 # later than any deadline below. Retries therefore spend time inside the
-# budget, never after it, and add no term. A review whose npm packument is
+# budget, never after it, and add no term. The same mark bounds the waits of
+# vetting._request_json: a call's turn at a paced npm endpoint (eight searches
+# in ten seconds and forty download counts in a minute, so a full batch of
+# twenty npm reviews waits about twenty seconds, and up to two minutes when
+# an earlier command has just used the minute's download counts) and the wait
+# before a call answered with HTTP 429 is sent again. Past the mark no call
+# waits and none is sent twice. A review whose npm packument is
 # too large to read spends two more registry calls (the dist-tags and the
-# version document) and skips the two repository-manifest fetches, so it
+# version document) and skips the repository-manifest fetches, so it
 # stays within _REVIEW_CALLS.
 _REVIEW_BATCH = 20
 _REVIEW_BUDGET_SECONDS = 150.0
@@ -3939,9 +3945,11 @@ _PIN_HELP = {
 }
 
 # Unpinned build requirements whose exact version the denial looks up, one
-# PyPI call each, never retried, and only while the review deadline leaves
-# room for the call: they end before the deadline, so the budget arithmetic
-# is unchanged.
+# PyPI call each, not retried after a timeout or a reset, and only while the
+# review deadline leaves room for the call. An HTTP 429 is waited out as for
+# every call (vetting._request_json), and that wait ends before the earlier
+# mark evaluate() set. So they end before the deadline, and the budget
+# arithmetic is unchanged.
 _BUILD_PIN_LOOKUPS = 3
 
 
@@ -4243,6 +4251,7 @@ _SIGNAL_KEYS = (
     (re.compile(r"sdist only: setup\.py may execute on install"), "sdist"),
     (re.compile(r"no wheel for this platform\b.*"), "sdist"),
     (re.compile(r"the sdist's build backend .*unreviewed"), "build"),
+    (re.compile(r"version published by '[^']*', who is not a listed maintainer"), "publisher"),
 )
 _UNMET_KEYS = (
     (re.compile(r"version age \d+ day\(s\), under \d+"), "fresh"),
@@ -4259,6 +4268,10 @@ _UNMET_KEYS = (
     (re.compile(r"registry history too large to read\b.*"), "history"),
     (re.compile(r"one edit from '[^']*', which has .*"), "lookalike"),
     (re.compile(r"no wheel for this version\b.*"), "sdist"),
+    # The signal, this criterion and the vetter's code say one thing: it is said once.
+    (re.compile(r"published by '[^']*', not a listed maintainer, without provenance or trusted "
+                r"publishing|publisher is not a listed maintainer and has no provenance or trusted "
+                r"publishing"), "publisher"),
     # Unknown because the history could not be read: the history line says so.
     (re.compile(r"(package age|version age) unknown day\(s\).*|unknown release\(s\).*"), "unknown"),
 )
@@ -4275,7 +4288,6 @@ _CODE_KEYS = {
 }
 _FIXED_PHRASES = {
     "install": "runs code while installing (install script)",
-    "publisher": "published by an account that is not one of its maintainers",
     "provenance": "one maintainer, not signed, under 2 years old",
     "tree": "pulls in over 50 other packages",
     "mismatch": "its source repository does not match the one it declares",
@@ -4418,10 +4430,26 @@ class _Phrases:
             return f"name is one edit away from '{name}', a far more popular package (possible typosquat)"
         return "name looks like a far more popular package (possible typosquat)"
 
+    def publisher(self):
+        """The hook's signal, its unmet criterion and the vetter's code all come
+        to this one line. The account is named, and the release called unsigned,
+        only on the hook's own evidence: the vetter's code alone gets the plain
+        phrase, because the registry may list that account as a maintainer."""
+        own = any(_key_of(_SIGNAL_KEYS, s) == "publisher" for s in self.signals)
+        unsigned = any(_key_of(_UNMET_KEYS, u) == "publisher" for u in self.unmet)
+        name = self.evidence.get("publisher")
+        maintainers = self.evidence.get("maintainers")
+        named = ((own or unsigned) and isinstance(name, str)
+                 and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name)
+                 and name not in (maintainers if isinstance(maintainers, list) else []))
+        who = f"'{name}', not one of its maintainers" if named \
+            else "an account that is not one of its maintainers"
+        return f"published by {who}" + (", and not signed" if unsigned else "")
+
     def phrase(self, key):
         if key in _FIXED_PHRASES:
             return _FIXED_PHRASES[key]
-        return {"fresh": self.fresh, "young": self.young, "few": self.few,
+        return {"fresh": self.fresh, "young": self.young, "few": self.few, "publisher": self.publisher,
                 "adoption": self.adoption, "stale": self.stale,
                 "vulns": self.vulns_phrase, "lookalike": self.lookalike}[key]()
 
@@ -4648,9 +4676,11 @@ def _summary_facts(report: dict, verdicts: dict) -> dict:
 _REGISTRY_NAMES = {"npm": "npm", "pypi": "PyPI"}
 
 
-def _render_summary(clean: list, count: int, verdicts: dict) -> list:
+def _render_summary(clean: list, count: int, verdicts: dict, short: bool = False) -> list:
     """The "Why" line for every package shown with nothing under it, computed
-    for this batch: a phrase appears only when it held for each of them."""
+    for this batch: a phrase appears only when it held for each of them. With
+    `short`, the same facts in fewer words, for a prompt whose lines are needed
+    for package names."""
     if not clean:
         return []
     facts = [_summary_facts(report, verdicts) for report in clean]
@@ -4661,19 +4691,22 @@ def _render_summary(clean: list, count: int, verdicts: dict) -> list:
     ecosystems = {(r.get("resolved_identity") or {}).get("ecosystem") for r in clean}
     phrases = []
     if held("registry"):
-        phrases.append(f"from the official {_REGISTRY_NAMES[next(iter(ecosystems))]} registry"
-                       if len(ecosystems) == 1 else "from the official registries")
+        registry = (f"official {_REGISTRY_NAMES[next(iter(ecosystems))]} registry"
+                    if len(ecosystems) == 1 else "official registries")
+        phrases.append(registry if short else f"from the {registry}")
     if held("age"):
-        phrases.append("first published over a year ago")
+        phrases.append("over a year old" if short else "first published over a year ago")
     if held("downloads"):
-        phrases.append("widely used (10,000+ downloads a week)")
+        phrases.append("10,000+ downloads a week" if short
+                       else "widely used (10,000+ downloads a week)")
     if held("osv"):
         phrases.append("no known vulnerabilities or malware reports for "
                        f"{'this version' if len(clean) == 1 else 'these versions'} (checked today)")
     if all(f["wheel"] or f["scripts"] for f in facts):
-        phrases.append("nothing runs while installing")
+        phrases.append("nothing runs on install" if short else "nothing runs while installing")
     if held("manifest"):
-        phrases.append("published from its own source repository")
+        phrases.append("own source repository" if short
+                       else "published from its own source repository")
     if len(clean) == count:
         lead = "Why: "
     else:
@@ -4708,13 +4741,57 @@ def _render_header(kinds: list) -> str:
     return f"Package Guard — approve {_noun(count)}: {', '.join(parts)}"
 
 
+def _approval_blocks(reports, kinds: dict, verdicts: dict) -> list:
+    """`(reports, tail)` per block of the prompt, in order. `tail` is what stands
+    under the name: the package's reason lines and, for a package that needs the
+    human's decision, Claude's suggestion. Packages of one kind whose tails are
+    word for word the same share a block, so a reason that holds for three
+    packages is read once and takes its lines once. A package whose own line
+    carries a sentence (a fresh release) keeps a block to itself."""
+    blocks, shared = [], {}
+    for report in reports:
+        verdict = verdicts.get(report["review_id"])
+        kind = kinds[report["review_id"]]
+        tail = _package_details(report, verdict)
+        if verdict and kind != "recommended":
+            tail = tail + _render_verdict(verdict, report)
+        key = (kind, tuple(tail))
+        alone = not tail or bool(_continuity_suffix(report))
+        if not alone and key in shared:
+            shared[key][0].append(report)
+            continue
+        block = ([report], tail)
+        blocks.append(block)
+        if not alone:
+            shared[key] = block
+    return blocks
+
+
+def _block_lines(block) -> list:
+    """One block: `ecosystem:name@version` alone on its line -- the column a
+    human scans for a lookalike -- or, for packages that share their reasons,
+    "Each of:" and the names side by side, then the reasons. The words come
+    first and a second line of names is indented under the first, so the block
+    never looks like the plain names of the packages that have no reasons."""
+    members, tail = block
+    if len(members) == 1:
+        line = f"{_label(members[0]['resolved_identity'])}{_continuity_suffix(members[0])}"
+        return _wrap(line, "  ", _DETAIL_MORE) + tail
+    names = "   ".join(_label(r["resolved_identity"]) for r in members)
+    return _wrap(names, _EACH_OF, " " * len(_EACH_OF)) + tail
+
+
+_EACH_OF = "  Each of: "
+
+
 def _render_approval(reports, verdicts: dict | None = None) -> str:
     """The permission prompt, in plain words for a reader who is not a
     package expert: a header that says which kind of prompt it is, one line
     per package with reason lines only where something needs the human's eye
     and Claude's suggestion under a package that needs a decision, one "Why"
     line for the recommended packages with nothing under them, and the
-    question. Flagged and decision packages come first. No review ids and no
+    question. Flagged and decision packages come first. Packages with the same
+    reasons share them (`_approval_blocks`). No review ids and no
     paths: the human cannot act on them in a modal prompt, and `cli.py show`
     carries every dropped fact."""
     verdicts = verdicts or {}
@@ -4727,7 +4804,7 @@ def _render_approval(reports, verdicts: dict | None = None) -> str:
     order = [kinds[r["review_id"]] for r in reports]
     count = len(reports)
     header = _wrap(_render_header(order), "", "  ")
-    blocks = [_render_package_block(r, verdicts.get(r["review_id"])) for r in reports]
+    blocks = _approval_blocks(reports, kinds, verdicts)
     clean = [r for r in reports
              if kinds[r["review_id"]] == "recommended" and not details[r["review_id"]]]
     summary = _render_summary(clean, count, verdicts) if "recommended" in order else []
@@ -4737,7 +4814,7 @@ def _render_approval(reports, verdicts: dict | None = None) -> str:
     else:
         question = (f"Approve these exact versions{anyway}? To skip one or see details, reject and "
                     "tell Claude.")
-    lines = header + [line for block in blocks for line in block]
+    lines = header + [line for block in blocks for line in _block_lines(block)]
     lines += ([""] if summary else []) + summary + [question]
     if len(lines) <= _PROMPT_LINES:
         return "\n".join(lines)
@@ -4745,16 +4822,20 @@ def _render_approval(reports, verdicts: dict | None = None) -> str:
         # Too tall: each package's advisories and their fix take one line, as the count
         # they replace did, before anything is split (`_prompt_too_tall`).
         return _render_approval([dict(r, _compact=True) if _advice(r) else r for r in reports], verdicts)
-    # Too tall to be shown whole: the names with nothing to say beside them share lines,
-    # and the blank line goes.
+    # Too tall to be shown whole: the names with nothing to say beside them share lines
+    # and the blank line goes. If that is still too tall, the "Why" line says the same
+    # facts in fewer words.
     lines, names = list(header), []
-    for report, block in zip(reports, blocks):
-        name = "  " + _label(report["resolved_identity"])
-        if report in clean and block == [name]:
+    for block in blocks:
+        rendered = _block_lines(block)
+        name = "  " + _label(block[0][0]["resolved_identity"])
+        if block[0][0] in clean and rendered == [name]:
             names.append(name.strip())
         else:
-            lines += block
+            lines += rendered
     lines += _wrap("   ".join(names), "  ", "  ") if names else []
+    if summary and len(lines) + len(summary) + 1 > _PROMPT_LINES:
+        summary = _render_summary(clean, count, verdicts, short=True)
     return "\n".join(lines + summary + [question])
 
 
@@ -5332,7 +5413,7 @@ def _handle_cli(call, root, transcript_path=None) -> dict:
             "PACKAGE_GUARD_REVIEW_BUDGET: the approve-time evidence refresh did not finish for "
             + " ".join(abandoned) + ". Nothing was approved; re-run the same approve command.",
         )
-    failures, malware, lapsed = [], [], []
+    failures, malware, lapsed, unchecked = [], [], [], []
     for report in reports:
         found = refreshed[report["review_id"]]
         label = f"{report['review_id']} ({_label(report['resolved_identity'])})"
@@ -5347,6 +5428,25 @@ def _handle_cli(call, root, transcript_path=None) -> dict:
             if not vetting.is_established(fresh):
                 unmet = ((found.get("reputation") or {}).get("unmet") or ["reputation not checked"])
                 lapsed.append(f"{label}: {'; '.join(unmet)}")
+                unchecked.append(vetting.only_unavailable(unmet))
+    if lapsed and not malware and not failures and all(unchecked):
+        # No criterion failed: a check could not be made. The cause is whatever
+        # the provider call ended in (a limit on requests, an outage, an answer
+        # that could not be read, a certificate), and each item names it after
+        # "unavailable", so the words here claim none of them. Still a refusal, since
+        # nothing is approved on a check that was not made; but the same command
+        # a minute later is the cheap way through when the cause passes, and
+        # the vetter is for the second refusal.
+        return _decision(
+            "deny",
+            "PACKAGE_GUARD_CLI_REFUSED: cannot approve yet — the guard could not make its checks at "
+            "approve time for " + " | ".join(lapsed)
+            + ". No check failed, and nothing was approved. The cause follows each \"unavailable\". "
+            "A registry that limits requests or did not answer usually answers a minute later: wait "
+            "a minute, then run the same approve command again. "
+            f"If it is refused for this reason a second time, launch the {store.vetter_agent()} with "
+            "these review ids and approve after its report has arrived.",
+        )
     if lapsed and not malware and not failures:
         return _decision(
             "deny",
