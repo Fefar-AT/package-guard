@@ -21,6 +21,9 @@ In the project root, nothing else, nothing outside it:
   Existing approvals are never touched.
 - `.claude/package-guard/reports/.gitignore`.
 - machine-local state lines in `.gitignore`.
+- with the sandbox only (step 2, or an older install that had it): the sandbox block in
+  `.claude/settings.json`, which you commit, and the plugin's own entries in
+  `.claude/settings.local.json`, which is yours alone and is added to `.gitignore`.
 
 It writes nothing into `CLAUDE.md` or `AGENTS.md`. If an earlier version left a
 `## Packages` section in `CLAUDE.md`, setup removes it, unless someone has
@@ -48,7 +51,13 @@ directory Claude Code was started in. Write it out in full before showing a comm
    ```
 
    Ask whether to go ahead. Do not suggest the setup command before they say yes.
-2. On yes, show them exactly this one command to run themselves:
+2. On yes, ask once whether they also want Claude Code's sandbox in this project (off unless
+   they say yes): it makes the operating system refuse any write to the guard's files and
+   approvals by any Bash command, and keeps every website reachable. It also confines every
+   other Bash command: git over SSH fails on macOS, Docker does not run in it, and Linux or
+   WSL2 needs `bubblewrap` and `socat`, or Claude Code will not start in the project. Then show
+   them exactly this one command to run themselves, with ` --sandbox` after `--plugin` only if
+   they said yes:
 
    ```
    ! sh "${CLAUDE_PLUGIN_ROOT}/scripts/pg-run" "${CLAUDE_PLUGIN_ROOT}/install.py" 1 --plugin "<project>"

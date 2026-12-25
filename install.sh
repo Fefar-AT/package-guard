@@ -3,6 +3,10 @@
 #
 #   sh install.sh [<project>]       guards <project> (default: the current directory)
 #   sh install.sh <new-dir>         creates <new-dir>, git init, guards it
+#   sh install.sh <project> --sandbox   the same, plus the strict sandbox (as PG_SANDBOX=1)
+#
+# Any other option, or a second folder, is refused before anything is changed:
+# --check and --uninstall belong to install.py.
 #
 # Run it from a copy of the repository (a clone, or an unzipped download), or
 # straight from GitHub: the repository is public, so
@@ -78,7 +82,24 @@ find_python() {
     return 1
 }
 
-# --- 0. platform and tools ------------------------------------------------------
+# --- 0. arguments, platform and tools -------------------------------------------
+
+# An option this script ignored would still run a full install: `--check` would
+# change the project, and `--sandbox` would leave the sandbox off without a word.
+sandbox="${PG_SANDBOX:-}"
+project=""
+for arg in "$@"; do
+    case "$arg" in
+        --sandbox) sandbox=1 ;;
+        -*) fail "install.sh does not take $arg; nothing was changed. It takes a project folder and --sandbox.
+To check or remove an install, run install.py from your copy of Package Guard:
+  uv run --no-project --no-config --no-python-downloads --python 3.11 <copy>/install.py <project> --check
+  uv run --no-project --no-config --no-python-downloads --python 3.11 <copy>/install.py <project> --uninstall" ;;
+        *)
+            [ -z "$project" ] || fail "install.sh takes one project folder, and got \"$project\" and \"$arg\"; nothing was changed. Put quotes around a path with spaces."
+            project="$arg" ;;
+    esac
+done
 
 case "$(uname -s)" in
     Darwin|Linux) ;;
@@ -88,12 +109,12 @@ esac
 command -v git  >/dev/null 2>&1 || fail "git is required. macOS: xcode-select --install; Ubuntu: sudo apt install git"
 command -v curl >/dev/null 2>&1 || fail "curl is required. Ubuntu: sudo apt install curl"
 
-# With PG_SANDBOX=1 the project's settings turn on the Claude Code
+# With --sandbox or PG_SANDBOX=1 the project's settings turn on the Claude Code
 # sandbox with failIfUnavailable, so on Linux Claude Code will not start there
 # without these. A warning, not a failure: the machine that installs is not
 # always the machine that runs Claude Code.
 sandbox_flag=""
-[ "${PG_SANDBOX:-}" = "1" ] && sandbox_flag="--sandbox"
+[ "$sandbox" = "1" ] && sandbox_flag="--sandbox"
 if [ -n "$sandbox_flag" ] && [ "$(uname -s)" = Linux ]; then
     for tool in bwrap socat; do
         command -v "$tool" >/dev/null 2>&1 \
@@ -104,7 +125,7 @@ fi
 # --- 1. target -----------------------------------------------------------------
 
 # Checked after the tools so a refusal leaves no half-made directory behind.
-target="${1:-$PWD}"
+target="${project:-$PWD}"
 fresh=0
 if [ ! -e "$target" ]; then
     mkdir -p "$target" || fail "cannot create $target"

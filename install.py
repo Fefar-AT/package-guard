@@ -58,6 +58,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
@@ -200,10 +201,11 @@ CLI_PREFIX = "uv run --no-project --no-config --no-python-downloads"
 # when it is the entry's only wildcard, and these entries already have one in the path,
 # so `... cli.py reconcile *` never matched the `reconcile` the guard prints.
 # `status` is listed because the guard prints it as a command to run; it only reads.
+SANDBOX_CLI_VERBS = ("approve", "decline", "undecline", "revoke", "reconcile", "audit", "mode",
+                     "on", "status", "env")
 SANDBOX_EXCLUDED = tuple(
     f"{CLI_PREFIX} *.claude/hooks/package_guard/cli.py {verb}{tail}"
-    for verb in ("approve", "decline", "undecline", "revoke", "reconcile", "audit", "mode", "on",
-                 "status", "env")
+    for verb in SANDBOX_CLI_VERBS
     for tail in ("", " *")
 )
 SANDBOX_LISTS = (
@@ -211,6 +213,60 @@ SANDBOX_LISTS = (
     (("filesystem", "denyWrite"), SANDBOX_DENY_WRITE),
     (("filesystem", "allowWrite"), SANDBOX_ALLOW_WRITE),
 )
+# The plugin's CLI is <plugin>/guard/package_guard/cli.py, and the plugin folder is
+# `<cache>/package-guard/package-guard/<version>/` under the person's own home. The entries name
+# that exact path, in the project's settings.local.json: the path is one person's, so it is not
+# committed. A `*` anywhere in it would be matched as text, and Claude Code lets `*` cross `/`, so
+# `<cache>/../../<project>/guard/package_guard/cli.py` (a file an agent plants) would match
+# (measured live) and leave the sandbox, with only the hook's text check in its way.
+# Exact paths have no such form. Cost: a plugin update changes the path, so --check fails until
+# the setup is run again. The cache folder is outside the sandbox's writable places.
+PLUGIN_SANDBOX_LISTS = SANDBOX_LISTS[1:]
+LOCAL_SETTINGS = Path(".claude/settings.local.json")
+
+
+def plugin_sandbox_excluded(plugin: Path | None = None) -> tuple[str, ...]:
+    """The plugin CLI's verbs, bare and with ` *`, for the exact plugin folder `plugin` (this
+    installer's own folder when run from a plugin)."""
+    plugin = (SOURCE if plugin is None else plugin).resolve()
+    # The guard prints the path through shlex.quote (store.cli_command), so a home folder with a
+    # space or a quote is matched in its quoted form.
+    # The guard names its CLI by the real folder it runs from (store.own_cli), so a `guard/` that
+    # is a link to somewhere else is matched by where it points, not by where it is listed.
+    where = shlex.quote(os.path.join(os.path.realpath(plugin / "guard" / "package_guard"), "cli.py"))
+    return tuple(f"{CLI_PREFIX} {where} {verb}{tail}"
+                 for verb in SANDBOX_CLI_VERBS for tail in ("", " *"))
+
+
+def plugin_sandbox_deny(plugin: Path | None = None) -> tuple[str, ...]:
+    """The plugin's folder, write-denied: the CLI in it runs outside the sandbox, so sandboxed
+    Bash must not be able to edit it, whatever a person's own `allowWrite` holds."""
+    plugin = (SOURCE if plugin is None else plugin).resolve()
+    guard = Path(os.path.realpath(plugin / "guard" / "package_guard"))
+    # A `guard/` linked to a folder outside the plugin is the CLI's real home: deny that too.
+    return (plugin.as_posix(),) if guard.is_relative_to(plugin) else (plugin.as_posix(), guard.as_posix())
+
+
+def plugin_cli_problem(target: Path, plugin: Path | None = None) -> str | None:
+    """Why the plugin CLI cannot be listed as allowed outside the sandbox, or None. The entry
+    is text Claude Code matches, so the path must be absolute, name a CLI that is there, hold no
+    character Claude Code would read as a pattern, and lie outside the project, where Claude
+    could edit the program that runs unsandboxed."""
+    plugin = (SOURCE if plugin is None else plugin).resolve()
+    cli = plugin / "guard" / "package_guard" / "cli.py"
+    if not cli.is_file():
+        return (f"no guard/package_guard/cli.py under {plugin}: run this from the installed plugin "
+                "(/package-guard:setup shows the command), not from a source checkout")
+    # The entry names the CLI by its real folder, so a linked `guard/` is judged by where it points.
+    for folder in dict.fromkeys((plugin, cli.parent.resolve())):
+        if any(c in str(folder) for c in "*?[\\"):
+            return (f"the plugin's folder {folder} holds a character (* ? [ or a backslash) that "
+                    "Claude Code would read as a pattern in an excluded command")
+        if folder.is_relative_to(target.resolve()):
+            return f"the plugin's folder {folder} is inside the project, where Claude could edit its CLI"
+    return None
+
+
 LEGACY_SANDBOX_LISTS = ((("network", "allowedDomains"), LEGACY_SANDBOX_DOMAINS),)
 
 CLAUDE_MD_HEADING = "## Packages"
@@ -410,20 +466,32 @@ def _copy_components(target: Path) -> list[str]:
     return changed
 
 
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise InstallError(f"{path} is not UTF-8 text ({exc}); save it as UTF-8 and re-run") from exc
+
+
 def _load_json(path: Path, what: str) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:  # not JSON, not UTF-8, or nested without end
         raise InstallError(f"{path} is not valid JSON ({exc}); fix it and re-run") from exc
     if not isinstance(data, dict):
         raise InstallError(f"{path} must hold a JSON object to merge {what} into")
     return data
 
 
-def _is_guard_entry(entry: dict) -> bool:
-    hooks = entry.get("hooks")
-    return isinstance(hooks, list) and any(
-        isinstance(h, dict) and HOOK_MARK in h.get("command", "") for h in hooks)
+def _entry_commands(entry) -> list[str]:
+    """The commands of one hook entry; none for an entry that is not shaped like one."""
+    hooks = entry.get("hooks") if isinstance(entry, dict) else None
+    return [h["command"] for h in (hooks if isinstance(hooks, list) else ())
+            if isinstance(h, dict) and isinstance(h.get("command"), str)]
+
+
+def _is_guard_entry(entry) -> bool:
+    return any(HOOK_MARK in command for command in _entry_commands(entry))
 
 
 def _widened(matcher) -> str | None:
@@ -519,7 +587,7 @@ def _merge_settings(target: Path, sandbox: bool = False) -> list[str]:
                 if _set_on_failure(hook, event):
                     changed.append(f"hook onFailure  {event} -> {ON_FAILURE[event]}")
         present = {
-            h.get("command") for e in existing for h in e.get("hooks", [])
+            c for e in existing for c in _entry_commands(e)
         }
         for entry in entries:
             commands = [h["command"] for h in entry["hooks"]]
@@ -558,8 +626,9 @@ def _merge_exclusions(settings: dict) -> list[str]:
     return _merge_sandbox_lists(sandbox, SANDBOX_LISTS[:1])
 
 
-def _merge_sandbox(settings: dict) -> list[str]:
-    """Turn the sandbox on and add the guard's entries; keep the rest."""
+def _merge_sandbox(settings: dict, lists=SANDBOX_LISTS) -> list[str]:
+    """Turn the sandbox on and add the guard's entries (`lists`: the file install's, or the
+    plugin's); keep the rest."""
     sandbox = settings.setdefault("sandbox", {})
     if not isinstance(sandbox, dict):
         raise InstallError(f"{SETTINGS} 'sandbox' must be a JSON object")
@@ -568,8 +637,11 @@ def _merge_sandbox(settings: dict) -> list[str]:
         if sandbox.get(key) is not value:
             sandbox[key] = value
             changed.append(f"sandbox  {key} = {json.dumps(value)}")
-    changed += _merge_sandbox_lists(sandbox, SANDBOX_LISTS)
-    allow = settings.setdefault("permissions", {}).setdefault("allow", [])
+    changed += _merge_sandbox_lists(sandbox, lists)
+    permissions = settings.setdefault("permissions", {})
+    if not isinstance(permissions, dict):
+        raise InstallError(f"{SETTINGS} 'permissions' must be a JSON object")
+    allow = permissions.setdefault("allow", [])
     if not isinstance(allow, list):
         raise InstallError(f"{SETTINGS} permissions.allow must be a JSON array")
     if SANDBOX_ALLOW_RULE not in allow:
@@ -578,12 +650,12 @@ def _merge_sandbox(settings: dict) -> list[str]:
     return changed
 
 
-def _merge_sandbox_lists(sandbox: dict, lists) -> list[str]:
+def _merge_sandbox_lists(sandbox: dict, lists, where: Path = SETTINGS) -> list[str]:
     changed = []
     for keys, entries in lists:
         present = _sandbox_list(sandbox, keys, create=True)
         if not isinstance(present, list):
-            raise InstallError(f"{SETTINGS} sandbox.{'.'.join(keys)} must be a JSON array")
+            raise InstallError(f"{where} sandbox.{'.'.join(keys)} must be a JSON array")
         for entry in entries:
             if entry not in present:
                 present.append(entry)
@@ -597,26 +669,26 @@ def _allow_rules(settings: dict) -> list:
     return allow if isinstance(allow, list) else []
 
 
-def _sandbox_ok(settings: dict) -> bool:
+def _sandbox_ok(settings: dict, lists=SANDBOX_LISTS) -> bool:
     sandbox = settings.get("sandbox")
     if not isinstance(sandbox, dict):
         return False
     if any(sandbox.get(k) is not v for k, v in SANDBOX_FLAGS.items()):
         return False
-    for keys, entries in SANDBOX_LISTS:
+    for keys, entries in lists:
         present = _sandbox_list(sandbox, keys, create=False)
         if not isinstance(present, list) or not set(entries) <= set(present):
             return False
     return SANDBOX_ALLOW_RULE in _allow_rules(settings)
 
 
-def _sandbox_missing(settings: dict) -> list[str]:
+def _sandbox_missing(settings: dict, lists=SANDBOX_LISTS) -> list[str]:
     """The guard's sandbox entries a settings file lacks (an install from before an entry was
     added), as `list.path  entry` strings."""
     sandbox = settings.get("sandbox")
     sandbox = sandbox if isinstance(sandbox, dict) else {}
     missing = []
-    for keys, entries in SANDBOX_LISTS:
+    for keys, entries in lists:
         present = _sandbox_list(sandbox, keys, create=False)
         present = present if isinstance(present, list) else []
         missing += [f"{'.'.join(keys)}  {entry}" for entry in entries if entry not in present]
@@ -787,7 +859,7 @@ def _seed_state(target: Path) -> list[str]:
 
 def _append_gitignore(target: Path) -> list[str]:
     path = target / ".gitignore"
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    text = _read_text(path) if path.exists() else ""
     present = {line.strip() for line in text.splitlines()}
     missing = [line for line in GITIGNORE_LINES if line not in present]
     if not missing:
@@ -815,7 +887,7 @@ def _append_gitignore(target: Path) -> list[str]:
 
 def _append_gitattributes(target: Path) -> list[str]:
     path = target / ".gitattributes"
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    text = _read_text(path) if path.exists() else ""
     present = {line.strip() for line in text.splitlines()}
     missing = [line for line in (*GITATTRIBUTES_LINES, *_bench_rows(target)[1])
                if line not in present]
@@ -848,12 +920,8 @@ def _settings_commands(settings: dict) -> list[str]:
     hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
         return []
-    return [
-        h.get("command", "")
-        for entries in hooks.values() if isinstance(entries, list)
-        for e in entries
-        for h in e.get("hooks", [])
-    ]
+    return [c for entries in hooks.values() if isinstance(entries, list)
+            for e in entries for c in _entry_commands(e)]
 
 
 def has_file_install(target: Path) -> bool:
@@ -867,18 +935,141 @@ def has_file_install(target: Path) -> bool:
     return any(HOOK_MARK in c for c in _settings_commands(settings))
 
 
-def install_plugin(target: Path) -> list[str]:
-    """Seed project state for the plugin; migrate a file-based install away."""
+def install_plugin(target: Path, sandbox: bool = False, plugin: Path | None = None) -> list[str]:
+    """Seed project state for the plugin; migrate a file-based install away. `sandbox` turns
+    Claude Code's strict sandbox on in the project's settings.json, and lists the plugin CLI
+    (the folder `plugin`, by default this installer's) as allowed outside it in the machine-local
+    settings.local.json, so the approve can write; a file install that had the sandbox keeps it
+    through the move."""
     changed = []
+    typed = sandbox
     if has_file_install(target):
-        changed += _remove_file_install(target)
+        sandbox = sandbox or _sandbox_carried(_settings_or_empty(target))
+    if sandbox:
+        # Before anything is removed or written: a plugin whose CLI cannot be listed fails here,
+        # and a file install's sandbox is not dropped without a word.
+        problem = plugin_cli_problem(target, plugin)
+        if problem:
+            raise InstallError(problem)
+        # A dry run: a settings file that cannot be read, merged into or written stops here, while
+        # the old install still guards the project and still says it had the sandbox.
+        _plan_plugin_sandbox(target, plugin, typed)
+        for path in (target / SETTINGS, target / LOCAL_SETTINGS):
+            _require_writable(path)
+    # The steps that only add come before the removal: whichever of them fails (a .gitignore that
+    # cannot be read, say), the old install still guards the project and a re-run starts over.
     changed += remove_legacy_section(target)
     changed += _seed_state(target)
     changed += _append_gitignore(target)
+    if sandbox:
+        changed += _ignore_local_settings(target)
+    migrating = has_file_install(target)
+    if migrating:
+        changed += _remove_settings_entries(target)
+    if sandbox:
+        changed += _merge_plugin_sandbox(target, plugin, typed)
+    if migrating:
+        # Last: if the code cannot be deleted, a re-run still finds the old install and its sandbox.
+        changed += _remove_code(target)
     return changed
 
 
-def check_plugin(target: Path) -> list[tuple[bool, str]]:
+def _local_settings_or_empty(target: Path) -> dict:
+    try:
+        return _load_json(target / LOCAL_SETTINGS, "the guard")
+    except (InstallError, OSError):
+        return {}
+
+
+def _sandbox_carried(settings: dict) -> bool:
+    """The sandbox is on in this settings file, with the guard's own write-denials: a file install
+    that opted in. A person's own `allowWrite` of `~/.npm` is not that."""
+    sandbox = settings.get("sandbox")
+    if not isinstance(sandbox, dict) or sandbox.get("enabled") is not True:
+        return False
+    deny = _sandbox_list(sandbox, ("filesystem", "denyWrite"), create=False)
+    return isinstance(deny, list) and SANDBOX_DENY_WRITE[0] in deny
+
+
+def _plugin_sandbox_opted(target: Path, plugin: Path | None = None) -> bool:
+    """A project that opted in: the guard's sandbox block in settings.json, or this machine's
+    local exclusions for the plugin CLI."""
+    if _sandbox_carried(_settings_or_empty(target)):
+        return True
+    local = _local_settings_or_empty(target).get("sandbox")
+    have = _sandbox_list(local, ("excludedCommands",), create=False) if isinstance(local, dict) else None
+    return isinstance(have, list) and any(e in have for e in plugin_sandbox_excluded(plugin))
+
+
+def _require_writable(path: Path) -> None:
+    """InstallError when `path`, or the nearest folder that would hold it, cannot be written."""
+    found = path
+    while not found.exists() and found != found.parent:
+        found = found.parent
+    if not os.access(found, os.W_OK):
+        raise InstallError(f"{found} is not writable; make it writable and re-run")
+
+
+def _plan_plugin_sandbox(target: Path, plugin: Path | None, typed: bool):
+    """(settings, its changes, local settings, its changes, notes), read and merged, not written.
+
+    A flag in the local file beats the committed one in Claude Code. `--sandbox` typed now puts a
+    loosened one back; a sandbox carried over from a file install leaves it, since that is a choice
+    this person made, and says so."""
+    path, local_path = target / SETTINGS, target / LOCAL_SETTINGS
+    settings = _load_json(path, "the guard") if path.exists() else {}
+    local = _load_json(local_path, "the guard") if local_path.exists() else {}
+    changed = _merge_sandbox(settings, PLUGIN_SANDBOX_LISTS)
+    sandbox = local.setdefault("sandbox", {})
+    if not isinstance(sandbox, dict):
+        raise InstallError(f"{LOCAL_SETTINGS} 'sandbox' must be a JSON object")
+    added, notes = [], []
+    for key, value in SANDBOX_FLAGS.items():
+        if key in sandbox and sandbox[key] is not value:
+            if typed:
+                sandbox[key] = value
+                added.append(f"local sandbox  {key} = {json.dumps(value)}")
+            else:
+                notes.append(f"kept  {LOCAL_SETTINGS.as_posix()} sandbox.{key} = "
+                             f"{json.dumps(sandbox[key])}, your own choice; run this again with "
+                             "--sandbox to put it back")
+    added += [f"local {line}" for line in _merge_sandbox_lists(
+        sandbox, ((("excludedCommands",), plugin_sandbox_excluded(plugin)),
+                  (("filesystem", "denyWrite"), plugin_sandbox_deny(plugin))), LOCAL_SETTINGS)]
+    return settings, changed, local, added, notes
+
+
+def _merge_plugin_sandbox(target: Path, plugin: Path | None = None, typed: bool = True) -> list[str]:
+    """Both files are read and checked before either is written. The local one goes first: its
+    entries do nothing while the sandbox is off, whereas the strict block without them makes
+    every approve fail."""
+    settings, changed, local, added, notes = _plan_plugin_sandbox(target, plugin, typed)
+    for path, data, lines in ((target / LOCAL_SETTINGS, local, added),
+                              (target / SETTINGS, settings, changed)):
+        if not lines:
+            continue
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
+        except OSError as exc:
+            raise InstallError(f"could not write {path} ({exc.strerror or exc}); fix it, then run "
+                               "this again with --sandbox") from exc
+    return changed + added + notes
+
+
+def _ignore_local_settings(target: Path) -> list[str]:
+    """settings.local.json holds one person's plugin folder: keep it out of a commit."""
+    path = target / ".gitignore"
+    text = _read_text(path) if path.exists() else ""
+    line = LOCAL_SETTINGS.as_posix()
+    if line in {l.strip() for l in text.splitlines()}:
+        return []
+    joiner = "" if not text or text.endswith("\n") else "\n"
+    path.write_text(text + joiner + line + "\n", encoding="utf-8", newline="\n")
+    return [f"gitignore  {line}"]
+
+
+def check_plugin(target: Path, sandbox: bool = False) -> list[tuple[bool, str]]:
     rows = [(not has_file_install(target),
              "no file-based install left (its hooks would run twice beside the plugin)")]
     for name in ("vetted.json", "declined.json"):
@@ -891,10 +1082,47 @@ def check_plugin(target: Path) -> list[tuple[bool, str]]:
     rows.append(mode_row(target))
     rows.append(legacy_section_row(target))
     rows.append(plugin_scope_row(target))
+    rows.append(plugin_sandbox_row(target, sandbox))
     app_target = refuse_app_target(target)
     if app_target is not None:
         rows.append((False, app_target))
     return rows
+
+
+def plugin_sandbox_row(target: Path, sandbox: bool,
+                       plugin: Path | None = None) -> tuple[bool, str]:
+    """A project that opted in (`--sandbox` now, or any guard sandbox entry already there) is
+    held to the whole block: the committed settings.json, and this machine's settings.local.json
+    listing the plugin CLI; otherwise the sandbox is off."""
+    settings = _settings_or_empty(target)
+    if not (sandbox or _plugin_sandbox_opted(target, plugin)):
+        return True, f"{SETTINGS} sandbox off (opt in with install.py --plugin --sandbox)"
+    what = (f"{SETTINGS} turns on the strict sandbox, and {LOCAL_SETTINGS} lets the plugin CLI "
+            "out of it (guard files write-denied)")
+    local = _local_settings_or_empty(target).get("sandbox")
+    local = local if isinstance(local, dict) else {}
+    if local.get("enabled") is False and not sandbox and _sandbox_ok(settings, PLUGIN_SANDBOX_LISTS):
+        return True, (f"{SETTINGS} turns on the strict sandbox; for you it is off, by your own "
+                      f"{LOCAL_SETTINGS}")
+    have = _sandbox_list(local, ("excludedCommands",), create=False)
+    have = have if isinstance(have, list) else []
+    deny = _sandbox_list(local, ("filesystem", "denyWrite"), create=False)
+    deny = deny if isinstance(deny, list) else []
+    missing = _sandbox_missing(settings, PLUGIN_SANDBOX_LISTS) + [
+        f"{LOCAL_SETTINGS.name}  {entry}" for entry in plugin_sandbox_excluded(plugin)
+        if entry not in have] + [
+        f"{LOCAL_SETTINGS.name}  denyWrite {entry}" for entry in plugin_sandbox_deny(plugin)
+        if entry not in deny]
+    # settings.local.json beats settings.json: a loosened flag there turns the sandbox off.
+    missing += [f"{LOCAL_SETTINGS.name}  loosens sandbox.{k}"
+                for k, v in SANDBOX_FLAGS.items() if k in local and local[k] is not v]
+    ok = _sandbox_ok(settings, PLUGIN_SANDBOX_LISTS) and not missing
+    if not ok and missing:
+        what += (f"; missing {len(missing)} entr{'y' if len(missing) == 1 else 'ies'} "
+                 f"({'; '.join(missing[:3])}{'; ...' if len(missing) > 3 else ''}): "
+                 "run install.py --plugin --sandbox here, which only adds "
+                 "(each teammate runs it once, and again after a plugin update)")
+    return ok, what
 
 
 # The plugin as Claude Code names it, and the one command that installs it for a project.
@@ -974,12 +1202,7 @@ def check(target: Path, sandbox: bool = False) -> list[tuple[bool, str]]:
             settings = _load_json(path, "the guard")
         except InstallError:
             settings = {}
-        commands = [
-            h.get("command", "")
-            for entries in settings.get("hooks", {}).values()
-            for e in entries
-            for h in e.get("hooks", [])
-        ]
+        commands = _settings_commands(settings)
         wanted = {
             h["command"]
             for entries in _guard_settings()[0].values()
@@ -1100,8 +1323,42 @@ def preexisting_note(target: Path) -> str:
             "project's install command (npm ci, uv sync, pip install -r requirements.txt).")
 
 
-def _remove_file_install(target: Path) -> list[str]:
-    """Remove the copied code, hook entries, deny rules and sandbox block."""
+def _remove_settings_entries(target: Path) -> list[str]:
+    """Remove the guard's hook entries, deny rules and sandbox block from settings.json. Called
+    before `_remove_code`: a file that cannot be read or written stops there with the guard still
+    whole, and settings never go on naming hook code that is gone."""
+    changed = []
+    settings_path = target / SETTINGS
+    if settings_path.exists():
+        settings = _load_json(settings_path, "the guard")
+        permissions = settings.get("permissions")
+        deny = permissions.get("deny") if isinstance(permissions, dict) else None
+        if isinstance(deny, list):
+            kept = [r for r in deny if not isinstance(r, str) or (
+                r not in LOCK_DENY and r not in BENCH_LOCK_DENY
+                and not any(mark in r for mark in (DENY_MARK, TRUST_DENY_MARK, SEED_DENY_MARK)))]
+            if len(kept) != len(deny):
+                permissions["deny"] = kept
+                changed.append("removed  deny rules")
+        hooks = settings.get("hooks")
+        for event, entries in list(hooks.items()) if isinstance(hooks, dict) else ():
+            if not isinstance(entries, list):
+                continue
+            kept = [e for e in entries if not _is_guard_entry(e)]
+            if len(kept) != len(entries):
+                changed.append(f"removed  hook {event}")
+                if kept:
+                    hooks[event] = kept
+                else:
+                    del hooks[event]
+        if _remove_sandbox(settings):
+            changed.append("removed  sandbox settings")
+        if changed:
+            settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return changed
+
+
+def _remove_code(target: Path) -> list[str]:
     changed = []
     for component in COMPONENTS:
         path = target / component
@@ -1111,39 +1368,11 @@ def _remove_file_install(target: Path) -> list[str]:
         elif path.exists():
             path.unlink()
             changed.append(f"removed  {component}")
-
-    settings_path = target / SETTINGS
-    if settings_path.exists():
-        settings = _load_json(settings_path, "the guard")
-        deny = settings.get("permissions", {}).get("deny")
-        if deny is not None:
-            kept = [r for r in deny if r not in LOCK_DENY and r not in BENCH_LOCK_DENY
-                    and not any(
-                mark in r for mark in (DENY_MARK, TRUST_DENY_MARK, SEED_DENY_MARK))]
-            if len(kept) != len(deny):
-                settings["permissions"]["deny"] = kept
-                changed.append("removed  deny rules")
-        for event in list(settings.get("hooks", {})):
-            entries = settings["hooks"][event]
-            kept = [
-                e for e in entries
-                if not any(HOOK_MARK in h.get("command", "") for h in e.get("hooks", []))
-            ]
-            if len(kept) != len(entries):
-                changed.append(f"removed  hook {event}")
-                if kept:
-                    settings["hooks"][event] = kept
-                else:
-                    del settings["hooks"][event]
-        if _remove_sandbox(settings):
-            changed.append("removed  sandbox settings")
-        if changed:
-            settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8", newline="\n")
     return changed
 
 
 def uninstall(target: Path) -> list[str]:
-    changed = _remove_file_install(target)
+    changed = _remove_settings_entries(target) + _remove_code(target)
 
     # Local state goes; the trust record stays. vetted.json and declined.json
     # are committed project history and deleting them is the owner's call.
@@ -1304,8 +1533,8 @@ def main(argv: list[str] | None = None) -> int:
         print("install.py: the target is this clone; pick the project to guard.", file=sys.stderr)
         return 2
 
-    if args.plugin and (args.sandbox or args.uninstall or args.init_user_trust):
-        print("install.py: --plugin takes only --check.", file=sys.stderr)
+    if args.plugin and (args.uninstall or args.init_user_trust):
+        print("install.py: --plugin takes only --check and --sandbox.", file=sys.stderr)
         return 2
 
     if not (args.check or args.uninstall):
@@ -1317,13 +1546,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.plugin:
             if args.check:
-                rows = check_plugin(target)
+                rows = check_plugin(target, args.sandbox)
                 for ok, what in rows:
                     print(f"{'pass' if ok else 'MISSING'}  {what}")
                 return 0 if all(ok for ok, _ in rows) else 1
             migrating = has_file_install(target)
             note = preexisting_note(target)
-            plugin_changed = install_plugin(target)
+            plugin_changed = install_plugin(target, args.sandbox)
             for line in plugin_changed:
                 print(line)
             if note:
@@ -1342,10 +1571,30 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  cd {shlex.quote(str(target))}")
             paths = (*MIGRATED_PATHS, *PLUGIN_PATHS) if migrating else PLUGIN_PATHS
             paths = (*paths, *_claude_md_paths(plugin_changed))
-            paths = (*dict.fromkeys((*paths, *_plugin_settings_paths(target))),)
+            paths = (*dict.fromkeys((*paths, *_plugin_settings_paths(target),
+                                     *((SETTINGS.as_posix(),) if args.sandbox else ()))),)
+            # settings.local.json is this machine's; the plugin's folder in it is one person's.
             for line in _commit_lines(target, paths, "Move Package Guard to the plugin" if migrating
                                       else "Set up Package Guard"):
                 print(f"  {line}")
+            if args.sandbox or _plugin_sandbox_opted(target):
+                print("")
+                print("Sandbox: ON. Bash cannot write the guard's files or approvals; every host")
+                print("stays reachable. macOS needs nothing; Linux and WSL2 need bubblewrap and")
+                print("socat, or Claude Code will not start in this project. The plugin's own CLI")
+                print("runs outside the sandbox, behind its approval prompt; that is listed in")
+                print(f"{LOCAL_SETTINGS}, which is yours alone (each teammate runs this once, and")
+                print("you run it again after a plugin update, which changes the plugin's folder).")
+                print("Git over SSH fails inside the sandbox, and so does an https remote that")
+                print("your git config rewrites to SSH.")
+                local = _local_settings_or_empty(target).get("sandbox")
+                if isinstance(local, dict) and local.get("enabled") is False:
+                    print(f"For you it stays off: your own {LOCAL_SETTINGS} says so.")
+            else:
+                print("")
+                print("Sandbox: off. A script Claude runs could still rewrite the guard's files.")
+                print("To close that, run this again with --sandbox. It confines every Bash command")
+                print("here (git over SSH fails inside it; Linux needs bubblewrap and socat).")
             if migrating:
                 print("Restart Claude Code so the old hooks unload.")
             if not plugin_enabled_for_project(target):
@@ -1399,6 +1648,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except InstallError as exc:
         print(f"install.py: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, UnicodeDecodeError) as exc:
+        # A .gitignore or CLAUDE.md that is not UTF-8, a file or folder that cannot be written.
+        print(f"install.py: stopped, a file could not be read or written: {exc}. Fix it and re-run.",
+              file=sys.stderr)
         return 2
 
 

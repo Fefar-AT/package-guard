@@ -8,6 +8,9 @@ what is left for you. The guard's messages start with `PACKAGE_GUARD_` or
 `error: no proposal was written`). A refusal that starts with none of these did
 not come from the guard.
 
+Not sure whether the guard is working at all? Type `/package-guard:doctor` in Claude
+Code (plugin installs).
+
 ## The messages
 
 | The message starts with | What it means | What you do |

@@ -1,5 +1,43 @@
 # Release notes
 
+## v1.12.14
+
+You can ask whether the guard is working, and the plugin can run inside Claude Code's
+sandbox if you want it to.
+
+**New.** `/package-guard:setup` now asks whether you want the sandbox. With it,
+the operating system refuses any write to the guard's files and your approvals
+from Claude's commands, whatever the command says. It is off unless you say yes,
+because it confines every command Claude runs: git over SSH fails inside it (and
+so does an https remote that your git settings rewrite to SSH), and Linux needs
+`bubblewrap` and `socat`.
+
+**What you do.** Run the setup with the sandbox once per machine, and again after a
+plugin update, which changes the plugin's folder. Until you do, an approval fails
+after your Yes with one line that ends in a command for you to type, and the session
+notice says the same. To turn the sandbox off, see [the sandbox](DETAILS.md#optional-the-sandbox).
+
+**Also.** When a guard command fails because it ran inside the sandbox, the message
+now says to type the `!` command at Claude Code's prompt. It said "in your own
+terminal", which was wrong.
+
+**New: `/package-guard:doctor`.** It says in one sentence whether the guard is checking
+installs in this session, and names the fix for anything that is wrong: hooks turned
+off in a settings file, setup not done, approval records that cannot be read, an old
+copy of the guard beside the plugin. It changes nothing. `status` prints the same health check.
+
+**New: [a one-page guide for your team](TEAM.md).**
+
+**Fixed.** `install.sh` ignored every option. `install.sh <project> --check` ran a
+full install, and `install.sh <project> --sandbox` left the sandbox off without
+saying so. `--sandbox` now works, and any other option is refused before anything
+changes.
+
+**Fixed.** Moving a project from the file install to the plugin could stop halfway and
+leave it with no guard, for example when `.gitignore` could not be read. The old install
+is now removed last, so if something goes wrong it still guards the project, and the
+message names what to fix.
+
 ## v1.12.13
 
 Claude can no longer delete the guard's own files with a cleanup command.

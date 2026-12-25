@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 import uuid
@@ -151,6 +152,73 @@ def cli_command(root, subcommand: str, ids: str) -> str:
         return (f"{base}{shlex.quote(cli_path(root))} {subcommand} "
                 f"--root {shlex.quote(os.path.realpath(str(root)))} {ids}")
     return f"{base}{cli_path(root)} {subcommand} {ids}"
+
+
+MAX_SETTINGS_BYTES = 5_000_000
+
+
+def read_regular(path: Path) -> str:
+    """The text of a regular file of a sane size; OSError for anything else. A pipe or a
+    link to a device in a cloned project would otherwise block the reader or fill memory."""
+    found = os.stat(path)
+    if not stat.S_ISREG(found.st_mode) or found.st_size > MAX_SETTINGS_BYTES:
+        raise OSError(f"{path.name} is not a regular file of a readable size")
+    return path.read_text(encoding="utf-8")
+
+
+def _json_object(path: Path) -> dict:
+    try:
+        value = json.loads(read_regular(path))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def plugin_sandbox_gap(root) -> str | None:
+    """One sentence for the agent, or None, when a plugin project has the guard's sandbox block on
+    but this plugin version's CLI is not listed as allowed outside it in the person's
+    settings.local.json (a teammate who pulled the block, or anyone after a plugin update): an
+    approval then runs sandboxed and fails after the person's Yes. Never raises.
+
+    The sentence lands in the agent's context, so a path with a control character (a folder
+    named with a newline) is left out of it, and it asks the person, never the agent, to run
+    the command."""
+    try:
+        if not plugin_mode():
+            return None
+        import shlex
+        root = Path(root)
+        cli = own_cli()
+        sandbox = _json_object(root / ".claude" / "settings.json").get("sandbox")
+        if not isinstance(sandbox, dict) or sandbox.get("enabled") is not True:
+            return None
+        files = sandbox.get("filesystem")
+        deny = files.get("denyWrite") if isinstance(files, dict) else None
+        if not isinstance(deny, list) or ".claude/package-guard" not in deny:
+            return None  # the sandbox is on, but not the guard's block: nothing of ours to fix
+        local = _json_object(root / ".claude" / "settings.local.json").get("sandbox")
+        local = local if isinstance(local, dict) else {}
+        if local.get("enabled") is False:
+            return None  # the person's own file turns it off: the approve runs unsandboxed
+        listed = local.get("excludedCommands")
+        wanted = f"uv run --no-project --no-config --no-python-downloads {shlex.quote(cli)} approve"
+        if isinstance(listed, list) and wanted in listed:
+            return None
+        head = ("The sandbox is on in this project, but this plugin version is not listed in "
+                ".claude/settings.local.json, so an approval runs sandboxed and fails after the "
+                "person's Yes. ")
+        plugin = plugin_root() or str(Path(cli).parents[2])
+        setup = (f"sh {shlex.quote(os.path.join(plugin, 'scripts', 'pg-run'))} "
+                 f"{shlex.quote(os.path.join(plugin, 'install.py'))} 1 --plugin --sandbox "
+                 f"{shlex.quote(os.path.realpath(str(root)))}")
+        if (not os.path.isfile(os.path.join(plugin, "install.py"))
+                or any(ord(c) < 0x20 or ord(c) == 0x7F for c in setup)):
+            return head + ("Ask the person to run `/package-guard:setup` again and answer yes to "
+                           "the sandbox. Do not run the setup yourself.")
+        return head + ("Ask the person to type this once at Claude Code's prompt, with the `!` "
+                       f"first (do not run it yourself): ! {setup}")
+    except Exception:  # noqa: BLE001 - a notice and an error line must never fail on this
+        return None
 
 
 def utcnow() -> str:

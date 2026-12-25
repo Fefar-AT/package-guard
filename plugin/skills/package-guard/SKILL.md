@@ -29,8 +29,15 @@ without popularity/near-name web research. Catalog problems or identity
 mismatches require research; nothing is silently approved.
 
 Only the real human permission prompt authorizes the project's exact package
-version. Never use auto/bypass permission mode or enter the human's response
-yourself. Approval in another project does not authorize this project.
+version. Never switch the session to bypass permissions or enter the human's
+response yourself. Auto mode does not remove the prompt: run the approve
+command the denial shows and the human's prompt appears. Do not ask your own
+question in chat first (which packages, which flags): that prompt is the
+question and it shows the evidence. If no prompt appeared, do not treat the
+package as approved by the person: the command may still have recorded an
+approval. Stop and say so. The person checks `.claude/package-guard/vetted.json`
+and, if they did not approve it, revokes it themselves: you never run `revoke`.
+Approval in another project does not authorize this project.
 
 ## Installation protocol
 

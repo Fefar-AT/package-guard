@@ -40,6 +40,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -189,14 +190,16 @@ def friendly_to_mode(verb: str, tail) -> list[str]:
 def _read(path: Path):
     """(data, problem): data None when absent; problem set when unusable."""
     try:
-        text = path.read_text(encoding="utf-8")
+        text = store.read_regular(path)
     except FileNotFoundError:
         return None, None
     except OSError as exc:
         return None, f"{path.name} is unreadable ({exc.__class__.__name__})"
+    except ValueError:
+        return None, f"{path.name} is not UTF-8 text"
     try:
         data = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, f"{path.name} is not valid JSON"
     if not isinstance(data, dict):
         return None, f"{path.name} is not a JSON object"
@@ -364,18 +367,41 @@ def append_log(root, entry: dict, now=None) -> None:
         pass
 
 
+_LOG_TAIL_BYTES = 256 * 1024
+
+
 def read_log(root, limit: int = 20) -> list[dict]:
+    """The last entries, from the end of the file: nothing trims the log. A first line cut in
+    half is not JSON and is skipped like any other."""
+    path = log_path(root)
     try:
-        lines = log_path(root).read_text(encoding="utf-8").splitlines()
+        found = os.stat(path)
+        if not stat.S_ISREG(found.st_mode):
+            return []
+        with path.open("rb") as handle:
+            handle.seek(max(0, found.st_size - _LOG_TAIL_BYTES))
+            lines = handle.read(_LOG_TAIL_BYTES).decode("utf-8", "replace").splitlines()
     except OSError:
         return []
     out = []
     for line in lines[-limit:]:
         try:
-            out.append(json.loads(line))
-        except ValueError:
+            entry = json.loads(line)
+        except (ValueError, RecursionError):
             continue
+        if isinstance(entry, dict):
+            out.append(entry)
     return out
+
+
+MAX_TEXT = 300
+
+
+def one_line(text, limit: int = MAX_TEXT) -> str:
+    """Text from a mode file, for printing. A committed file can hold anything, and a line
+    break in it would let it print lines of its own to the agent: a forged health check, say."""
+    text = " ".join("".join(c if c.isprintable() else " " for c in str(text)).split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "\u2026"
 
 
 def describe(current: Mode) -> str:
@@ -392,9 +418,9 @@ def describe(current: Mode) -> str:
     elif current.mode != "enforce" and current.scope in SCOPES:
         text += ", with no expiry"
     if current.reason:
-        text += f" -- reason: {current.reason}"
+        text += f" -- reason: {one_line(current.reason)}"
     if current.problem:
-        text += f" [{current.problem}; enforcing]"
+        text += f" [{one_line(current.problem)}; enforcing]"
     return text + "."
 
 
@@ -407,9 +433,9 @@ def _summary(found: Mode) -> str:
     elif found.mode != "enforce" and found.scope in SCOPES:
         text += ", no expiry"
     if found.reason:
-        text += f" -- reason: {found.reason}"
+        text += f" -- reason: {one_line(found.reason)}"
     if isinstance(found.set_by, str) and isinstance(found.set_at, str):
-        text += f" (set by {found.set_by} at {found.set_at})"
+        text += f" (set by {one_line(found.set_by)} at {one_line(found.set_at)})"
     return text
 
 

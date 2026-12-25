@@ -1129,9 +1129,31 @@ the network open, so there is no list of websites to maintain. It needs Claude
 Code v2.1.186 or later, and on Linux or WSL2 `bubblewrap` and `socat`
 (`sudo apt-get install bubblewrap socat`).
 
+**With the plugin.** `/package-guard:setup` asks whether you want the sandbox. If you
+say yes, the command it shows ends in `--plugin --sandbox`. It writes the same
+block into `.claude/settings.json`, which you commit. The plugin's own command line
+is listed as allowed outside the sandbox in `.claude/settings.local.json`, which is
+yours alone and is not committed. It names the exact folder of the plugin version you
+have, so a file Claude puts inside the project cannot use it. A teammate who pulls the
+committed block runs the same `--plugin --sandbox` setup once for their own machine, and
+everyone runs it again after a plugin update, which changes the plugin's folder.
+Until then `install.py --plugin --check` says so, and an approval fails with the
+one-line `error: could not use <file>` and a `!` command to type at Claude Code's
+prompt. Without `--sandbox`, setup
+adds nothing to the settings, except when it moves a file install that had the sandbox: that
+project keeps it, and if you had turned the sandbox off for yourself, it stays off for you. While the block is on and your
+plugin version is not listed, the session notice and the one-line error both give you the
+setup command.
+
+**Turning the plugin's sandbox off.** Claude cannot do this for you, and there is no
+command for it yet. Edit two files by hand: in `.claude/settings.json` delete the
+`sandbox` block and the `WebFetch(domain:*)` entry under `permissions.allow`, and in
+`.claude/settings.local.json` delete the `sandbox` block. Claude Code picks the change
+up without a restart.
+
 **Already opted in?** The list of writable places grew. After you update the guard,
 `install.py --check` fails on a sandboxed project and names the entries it lacks.
-Run the installer once more with `--sandbox` (`PG_SANDBOX=1 sh
+Run the installer once more with `--sandbox` (or `PG_SANDBOX=1 sh
 ~/.cache/package-guard/install.sh <project>`): it only adds, and your own entries
 stay.
 
@@ -1173,7 +1195,7 @@ changes a decision. Prefix each with
 .claude/hooks/package_guard/cli.py undecline <review-id>...  # reverse a decline
 .claude/hooks/package_guard/cli.py revoke <review-id>...     # withdraw an approval
 .claude/hooks/package_guard/cli.py audit                     # re-check approvals against OSV; list any with no review here
-.claude/hooks/package_guard/cli.py status                    # is the guard on, warning, or off, and why
+.claude/hooks/package_guard/cli.py status                    # is the guard on, warning, or off, and why; and a health check
 .claude/hooks/package_guard/cli.py on                        # turn the guard back on
 .claude/hooks/package_guard/cli.py env                       # is this bench dev or test
 .claude/hooks/package_guard/cli.py env test                  # declare this bench test
@@ -1204,6 +1226,12 @@ changed it, it is your own list and the guard still reads it.
 
 ## Troubleshooting
 
+With the plugin, start with `/package-guard:doctor`. It tests whether the hook runs in
+this session, then runs `status`, whose health check reads your settings files, the
+project's setup, `uv` and the sandbox. It changes nothing. A guard installed from files has
+the same health check in `sh .claude/hooks/package_guard/pg status`; that reads files only,
+so run `/hooks` in Claude Code to see that the session loaded the guard.
+
 | Symptom | Cause | Fix |
 |---|---|---|
 | The clone fails, hangs, or says "not found" | Usually no network access to github.com (a proxy, or a sandbox rule); or `PG_REF` names no branch; or `PG_REPO` is a private fork | Check the network first (in sbx: `sbx policy allow network --sandbox <name> github.com`); the installer prints git's own error. Private fork: [Logging in to GitHub](#logging-in-to-github) |
@@ -1213,7 +1241,7 @@ changed it, it is your own list and the guard still reads it.
 | The clone says "Repository not found" although you have access | Your git config sends GitHub URLs over SSH (`url...insteadOf`) with a key from another account | Run `git config --global --get-regexp insteadof`, and remove the rule or use the account's SSH key |
 | The upgrade's `git pull` asks for a username | git cannot use your `gh` login | Run `gh auth setup-git` once |
 | Every command is denied with "no runner found", and `uv` is installed | Python 3.11 is missing, and the install at session start failed or has not run yet | Run `uv python install 3.11` in a terminal, then start a new session |
-| A package installs with no prompt | The hooks are not loaded | Restart Claude Code in the project root; run `--check` |
+| A package installs with no prompt | You approved that version before; or the guard is off; or the hooks are not loaded, for example because `disableAllHooks` is set in a Claude settings file, which stops the guard with no message | Run `/package-guard:doctor`, or, for a guard installed from files, `/hooks`, `pg status` and the installer's `--check`. Restart Claude Code in the project root |
 | A refusal that does not start with `PACKAGE_GUARD_` | Something other than the guard blocked it | Read the message; the guard is not involved |
 | `PACKAGE_GUARD_ERROR` on every review | The registries or `api.osv.dev` are unreachable | Check your network or proxy |
 | Every review fails with `CERTIFICATE_VERIFY_FAILED` | The guard cannot find your machine's trusted certificates. It looks in the usual places, NixOS included; your machine keeps them somewhere else | Set `SSL_CERT_FILE` to your CA bundle file in the shell that starts Claude Code, then restart Claude Code |
@@ -1237,8 +1265,9 @@ commands confuse Claude and can let packages through the other one's path.
   commands whose text would change its files or your approvals, but a program
   Claude runs could still write to them without the command saying so. In a file
   install with [the sandbox](#optional-the-sandbox) on (`PG_SANDBOX=1`), the
-  operating system refuses those writes. The plugin does not set up the sandbox,
-  so there the guard's own checks are the only protection.
+  operating system refuses those writes. The plugin does the same when you ask
+  for it at setup (`--plugin --sandbox`); without that, the guard's own checks are
+  the only protection.
 - **An approval written by hand can still count.** The approvals file
   (`vetted.json`) is committed and shared, but review reports stay on the
   machine that made them. So the guard cannot check every approval against its

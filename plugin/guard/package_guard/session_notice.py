@@ -67,6 +67,9 @@ def main() -> int:
         sys.stdin.read()
         root = store.project_root(__file__)
         text = render(pg_mode.effective(root))
+        gap = store.plugin_sandbox_gap(root)
+        if gap:
+            text = f"{text} {gap}"
     except Exception:  # noqa: BLE001 - see the module docstring
         return 0
     try:

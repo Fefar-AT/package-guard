@@ -16,6 +16,7 @@ approves itself.
 
 - **On a Frappe bench:** [FRAPPE.md](FRAPPE.md)
 - **Claude was stopped, or something does not work:** [BLOCKED.md](BLOCKED.md)
+- **One page for your team:** [TEAM.md](TEAM.md)
 - **Everything else** (other installs, commands, limits): [DETAILS.md](DETAILS.md)
 - **What changed:** [CHANGELOG.md](CHANGELOG.md)
 

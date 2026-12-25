@@ -58,6 +58,7 @@ try:
     import bench_gate  # noqa: E402
     import disk_guard  # noqa: E402
     import environment as pg_environment  # noqa: E402
+    import health  # noqa: E402
     import manifest as pg_manifest  # noqa: E402
     import mode as pg_mode  # noqa: E402
     import store  # noqa: E402
@@ -724,17 +725,19 @@ def _mode_status(root) -> int:
     print(pg_mode.describe(pg_mode.effective(root)))
     print()
     for layer, path, state in pg_mode.layers(root):
-        print(f"  {layer:<9}{state}")
+        print(f"  {layer:<9}{pg_mode.one_line(state, 3 * pg_mode.MAX_TEXT)}")
         if path is not None:
             print(f"  {'':<9}{path}")
+    print("\n" + health.render(root))
     entries = pg_mode.read_log(root, _MODE_LOG_LINES)
     if entries:
         print("\nRecent changes (newest last):")
         for entry in entries:
-            details = " ".join(f"{k}={entry[k]}" for k in
+            details = " ".join(f"{k}={pg_mode.one_line(entry[k])}" for k in
                                ("scope", "mode", "reason", "by", "expires_at", "code", "command")
                                if entry.get(k) is not None)
-            print(f"  {entry.get('at', '?')}  {entry.get('event', '?')}  {details}")
+            at, event = (pg_mode.one_line(entry.get(k, "?")) for k in ("at", "event"))
+            print(f"  {at}  {event}  {details}")
     print("\nChange it (in your own terminal, not through Claude):")
     for verb, args in (("on", ""), ("warn", "[8h|forever]"), ("off", "[8h|forever]")):
         print("  " + store.human_command(root, verb, args))
@@ -1459,11 +1462,15 @@ def _os_error_line(argv, exc: OSError) -> str:
         rest, explicit = _explicit_root(list(argv))
         root = explicit if explicit is not None else store.project_root(__file__)
         command = store.cli_command(root, rest[0], shlex.join(rest[1:])).rstrip()
+        gap = store.plugin_sandbox_gap(root) if isinstance(exc, PermissionError) else None
+        if gap:
+            # The one cause worth naming: this plugin version is not listed. Run setup, then retry.
+            return f"error: could not use {where}: {why}. {gap}"
     except (store.StoreError, IndexError, OSError):
         command = "uv run --no-project --no-config --no-python-downloads " + " ".join(
             [store.CLI_SUFFIX] + [shlex.quote(a) for a in argv])
     return (f"error: could not use {where}: {why}.{cause} "
-            f"Run it in your own terminal: ! {command}")
+            f"Ask the person to type this at Claude Code's prompt, with the `!` first: ! {command}")
 
 
 def main(argv) -> int:
