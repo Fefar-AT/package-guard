@@ -503,6 +503,7 @@ it is this project's to review, as before.
 |---|---|---|
 | Claude will not run `git pull`, or a checkout that touches the guard's files | Incoming commits could change the guard or its approvals | Run it yourself: `! git pull` in Claude Code, or your terminal |
 | Claude will not edit `.claude/settings.json` or the guard's files | So Claude cannot switch the guard off | Edit them yourself |
+| A `find` that deletes across the whole project, such as `find . -type f -delete`, is refused | It could delete the guard's files and your approvals | Nothing: Claude cleans a named folder (`find ./build -type f -delete`) or deletes by one name pattern (`find . -name '*.pyc' -delete`) |
 | An install whose `postinstall` runs a script file is refused | The guard cannot see what that file installs | Let Claude add `--ignore-scripts`, or run it yourself |
 | `uv add`, `uv sync` or `uv build` refuses a build backend range, such as `uv_build>=0.9,<0.10` | The build backend runs unreviewed unless it is pinned | Let Claude change that line to the exact version the message names. This is allowed and adds no dependency. An app created with `uv init --app --no-package` has no build backend |
 | `npm audit fix`, `npm update` or `npm dedupe` is refused | They pick new versions while they run, so those would be installed before anyone reviewed them | Let Claude add `--package-lock-only --ignore-scripts`, then run `npm ci --ignore-scripts`. Each changed version is reviewed before it is installed |

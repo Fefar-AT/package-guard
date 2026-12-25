@@ -1,5 +1,34 @@
 # Release notes
 
+## v1.12.13
+
+Claude can no longer delete the guard's own files with a cleanup command.
+
+**Fixed.** Claude could delete the guard's files, your approvals among them,
+with a cleanup command that named none of them, such as
+`find . -name '*.json' -delete`. The guard now refuses a `find` that deletes
+unless it can tell that its files are left out. Ordinary cleanups still run: a
+named folder (`find ./build -type f -delete`) or one name pattern
+(`find . -name '*.pyc' -delete`).
+
+**What you may meet.** The guard refuses when it cannot read the whole line, so
+it also refuses a few lines that would have been harmless:
+
+- A line that only mentions `-delete` or `-rm` as a word of its own, such as
+  `echo -delete`, `grep -- -delete file`, or a commit message or `ssh host '…'`
+  text that holds a deleting `find`. (`--delete` and `--rm` are not affected.)
+- A folder worked out on the spot, such as `find $(pwd) -name x` or
+  `find "$DIR" ${X:-.}`, even when nothing is deleted.
+- A `find` run after a program the guard does not know, or after a directory
+  change it cannot follow exactly.
+
+When it refuses, it says so and nothing runs: name the folder or the pattern.
+
+**Limits.** The guard reads the text of the line. A command decoded when it
+runs (text piped through `base64 -d` into a shell, or a script file written
+earlier and run in another command) is outside what it can see, and so is a
+variable set outside the line that holds a deleting option.
+
 ## v1.12.12
 
 Fewer approval prompts in a project that already has many packages.

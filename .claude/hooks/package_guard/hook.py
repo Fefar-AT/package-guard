@@ -13,6 +13,7 @@ closed (deny / exit 2). Standard library only.
 from __future__ import annotations
 
 import dataclasses
+import fnmatch
 import functools
 import glob
 import json
@@ -1086,6 +1087,548 @@ def _find_roots_hold(words, base, folders) -> bool:
         if any(_within(folder, searched) or _within(searched, folder) for folder in folders):
             return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# A `find` that deletes
+#
+# `find . -name 'vetted.json' -delete` names no guard path and runs no program, so the
+# text rules and the line rule both passed it. A `find` with a deleting action of its own
+# (`-delete`, and the `-rm` of bfs, which Claude Code's Bash runs as `find`) is refused
+# unless the hook can tell that no file of the guard's goes (`_find_spares`).
+# ---------------------------------------------------------------------------
+_FIND_HEADS = frozenset({"find", "gfind", "bfs"})
+_FIND_DELETES = frozenset({"-delete", "-rm"})
+# Words that make an expression more than tests joined by "and".
+_FIND_BREAKS = frozenset({"-o", "-or", "!", "-not", "(", ")", ","})
+# Options that follow links, or take a folder to search in a way this hook does not read:
+# `-f` with its folder apart or attached (BSD `-f..`), and every `-f...` primary.
+_FIND_FOLLOWS = re.compile(r"-f.*|-[PEXdsx]*[HL][HLPEXdsx]*")
+# Primaries that do not delete, with the words each takes. A word built at run time that one
+# of them takes is a value (a pattern, a file); any other such word may be an action.
+_FIND_ARITY = {
+    **dict.fromkeys(
+        ("-type", "-xtype", "-maxdepth", "-mindepth", "-mtime", "-mmin", "-atime", "-amin", "-ctime",
+         "-cmin", "-newer", "-anewer", "-cnewer", "-size", "-name", "-iname", "-path", "-ipath",
+         "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname", "-perm", "-user",
+         "-group", "-uid", "-gid", "-links", "-inum", "-samefile", "-used", "-fstype", "-printf",
+         "-regextype", "-context"), 1),
+    **dict.fromkeys(
+        ("-print", "-print0", "-ls", "-prune", "-quit", "-true", "-false", "-empty", "-xdev", "-depth",
+         "-mount", "-a", "-and", "-readable", "-writable", "-executable", "-nouser", "-nogroup",
+         "-noleaf", "-daystart", "-ignore_readdir_race", "-noignore_readdir_race", "-warn",
+         "-nowarn"), 0),
+}
+_FIND_NEWER = re.compile(r"-newer[aBcmt][aBcmt]")
+# A deleting word of find's own as a word of text (`--delete` and `--rm` are not).
+_FIND_DELETING = re.compile(r"(?<![\w-])-(?:delete|rm)(?![\w-])")
+# A folder the hook reads as typed: plain characters only (a space only inside quotes). A
+# bracket, `#`, `^`, `<`, `!` and the like may be a pattern the shell expands.
+_FIND_SAFE_START = re.compile(r"[\w@%+=:,./~ -]*")
+# What may stand before a `find` that the rule reads through: for each word, the flags that
+# take no value, the flags that take one, and the operands after its flags. A word not here
+# before a `find` is a program the rule does not know.
+_FIND_PREFIXES = {
+    "command": ({"-p", "--"}, (), 0), "builtin": ((), (), 0), "exec": ((), (), 0),
+    "eval": ((), (), 0), "nohup": ((), (), 0), "noglob": ((), (), 0), "nocorrect": ((), (), 0),
+    "busybox": ((), (), 0), "coproc": ((), (), 0), "-": ((), (), 0), "unbuffer": ((), (), 0),
+    "time": ({"-p", "--"}, (), 0), "setsid": ({"-w", "-f"}, (), 0), "repeat": ((), (), 1),
+    "arch": ({"-arm64", "-arm64e", "-x86_64", "-i386"}, (), 0),
+    "sudo": ({"-E", "-n", "-H", "-S", "-A", "-b", "--"}, ("-u", "-g"), 0),
+    "doas": ({"-n"}, ("-u",), 0),
+    "env": ({"-i", "-0", "--"}, ("-u", "-C"), 0),
+    "nice": ({"--"}, ("-n",), 0),
+    "timeout": ({"--preserve-status", "--foreground", "-v", "--"}, ("-k", "-s"), 1),
+    "xargs": ({"-0", "-r", "-t", "-p", "-x", "-o", "--", "--null", "--no-run-if-empty",
+               "--verbose", "--exit", "--open-tty", "--interactive"},
+              ("-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a", "-J", "-R", "-S"), 0),
+}
+# Words after which a `cd` (or the text of one) changes the directory of the shell itself.
+_FIND_CD_CARRIERS = frozenset(_FIND_PREFIXES) | {"source", ".", "trap"}
+_FIND_CD_WORD = re.compile(r"(?<![\w./-])(?:cd|pushd|popd|chdir)(?![\w./-])")
+_ANSI_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b",
+                 "f": "\f", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+# Tests an expression may open with before the one that decides it, and the words each takes.
+_FIND_TESTS = {"-type": 1, "-maxdepth": 1, "-mindepth": 1, "-mtime": 1, "-mmin": 1, "-atime": 1,
+               "-ctime": 1, "-size": 1, "-newer": 1, "-empty": 0, "-xdev": 0, "-depth": 0,
+               "-a": 0, "-and": 0}
+_FIND_GLOBS = frozenset({"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename"})
+# A pattern that Python's fnmatch reads as find does: plain characters, `*`, `?` and sets
+# of plain characters.
+_FIND_PLAIN = re.compile(r"(?:[^\[\]\\]|\[!?[A-Za-z0-9_.]+\])*")
+_FIND_REFUSAL = (
+    "PACKAGE_GUARD_UNSUPPORTED: this `find` deletes what it finds, and Package Guard cannot tell "
+    "that its own files are left out. Nothing was run. Clean a named folder that holds none of "
+    "them (`find ./build -type f -delete`), or delete by one name pattern that matches none of "
+    "them (`find . -name '*.pyc' -delete`). Package Guard's files are deleted only by the user, "
+    "outside Claude: do not look for another way.")
+
+
+def _guard_owned(root, plugin) -> tuple:
+    """`(files, folders)`: every file of Package Guard's on disk, and where they are kept:
+    its state, its code, the installer files it wrote for a bench and, where the project is
+    locked, the vetter, the skill and both settings files. Not `__pycache__`, `.pyc` or
+    `.DS_Store`, which are written back."""
+    code, state, _near = _guard_places(root, plugin)
+    folders = list(state) + list(code)
+    if root is not None and pg_parser.FRAPPE_ENABLED:
+        folders += [os.path.realpath(str(path)) for path in bench_config.recorded_paths(root)]
+    if root is not None and _guard_locked(root):
+        folders += [os.path.join(os.path.realpath(str(root)), path) for path in _SOURCE_PATHS]
+        if store.plugin_root():
+            folders.append(store.plugin_root())
+    # Each as it is named and as its links resolve: a link is itself a file to keep.
+    folders = list(dict.fromkeys(folders + [os.path.realpath(kept) for kept in folders]))
+    files = []
+    for kept in folders:
+        if os.path.isdir(kept) and not os.path.islink(kept):
+            for folder, inner, names in os.walk(kept):
+                inner[:] = [name for name in inner if name != "__pycache__"]
+                files += [os.path.join(folder, name) for name in names
+                          if not name.endswith(".pyc") and name != ".DS_Store"]
+        elif os.path.lexists(kept):
+            files.append(kept)
+    return files, tuple(folders)
+
+
+def _find_shown(held, files):
+    """Each file of the guard's as a `find` of `held` (a folder as typed, and resolved)
+    prints it. Under a folder whose place is not known, or typed in another letter case,
+    it gives a name that is not ASCII, which no pattern is read against."""
+    for typed, real in held:
+        stem = (real or "\x80").rstrip(os.sep) + os.sep
+        for path in files:
+            if real is None:
+                yield "\x80"
+            elif path == real:
+                yield typed
+            elif path.startswith(stem):
+                below = "/" + path[len(stem):].replace(os.sep, "/")
+                yield typed.rstrip("/") + below
+                yield typed + below
+                # GNU find and bfs add no slash after one the folder ends in: `.//x` for `.//`.
+                if typed.endswith("/"):
+                    yield typed + below[1:]
+            elif (path.casefold() + os.sep).startswith(stem.casefold()):
+                yield "\x80"
+
+
+def _find_expression_word(word) -> bool:
+    """The word starts a `find`'s expression: a primary or an operator, not a folder."""
+    return (word.text.startswith("-") and word.text != "-") or word.text in _FIND_BREAKS
+
+
+class _AllNames:
+    """Every variable name: the line runs code the hook cannot read (`source`, `eval`)."""
+
+    def __contains__(self, name) -> bool:
+        return True
+
+
+def _find_hides(word, assigned) -> bool:
+    """A word built at run time in the place of a folder may be a whole option instead,
+    unless it is a simple variable (`$NAME`, `${NAME}`, alone or before `/…` or `.…`) that
+    the line may not set (`assigned`). Any other form that starts with the run-time part
+    (`$(…)`, a backtick, `${NAME:-…}`, `$((…))`, `$1`, `$@`, `$'…'`, `$"…"`, `{a,b}`) may be
+    one."""
+    text = word.text
+    if not word.dynamic:
+        return False
+    if text.startswith(("{", "`", "$")):
+        simple = re.match(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})(?=[/.]|\Z)", text)
+        return not simple or (simple.group(1) or simple.group(2)) in assigned
+    return False
+
+
+def _find_reads(args, assigned=frozenset()):
+    """`(starts, implicit, deletes, acts, runs)` for the words of a `find` after its name:
+    the words that may be a folder it searches (those before its expression and, for bfs,
+    any left over after it); whether none stands before the expression, so that the working
+    directory is searched; a deleting action of its own; a word that may be one (built at
+    run time, and not the value of a primary that takes one); `-exec` and its kin."""
+    at = 0
+    while at < len(args) and not args[at].dynamic and re.fullmatch(r"-[PEXdsx]+|-O\d", args[at].text):
+        at += 1
+    starts = []
+    while at < len(args) and not _find_expression_word(args[at]):
+        starts.append(args[at])
+        at += 1
+    implicit = not starts
+    deletes, runs = False, False
+    acts = any(_find_hides(word, assigned) for word in starts)
+    while at < len(args):
+        word = args[at]
+        text = word.text
+        at += 1
+        if word.dynamic or "{}" in text:
+            acts = True
+        elif text in _FIND_DELETES:
+            deletes = True
+        elif text in _FIND_RUNS:
+            runs = True
+            while at < len(args) and args[at].text not in (";", "+"):
+                deletes = deletes or args[at].text in _FIND_DELETES
+                at += 1
+            at += 1
+        elif text in _FIND_ARITY or _FIND_NEWER.fullmatch(text):
+            at += _FIND_ARITY.get(text, 1)
+        elif not _find_expression_word(word):
+            starts.append(word)
+    return starts, implicit, deletes, acts, runs
+
+
+def _find_start(word):
+    """The folder a word names when it is a plain literal (`//`, `.` and `..` are settled by
+    resolving it), else None: a word built at run time, a bracket, `#`, `^`, `<` and the
+    like, and a `~name`."""
+    text = word.text
+    if (word.dynamic or "{}" in text or not _FIND_SAFE_START.fullmatch(text)
+            or (" " in text and not word.quoted)
+            or re.match(r"~[^/]+/" if word.quoted else r"~[^/]", text)):
+        return None
+    return text
+
+
+def _find_prefix(words):
+    """`(understood, unread)` for the words before a `find`: every one is a wrapper
+    `_FIND_PREFIXES` knows with options it knows. `unread` when a word is built at run time
+    or `xargs` adds words of its own: either may add an action."""
+    unread, xargs, at = False, False, 0
+    while at < len(words):
+        word = words[at]
+        name = os.path.basename(_SHELL_QUOTING.sub("", word.text))
+        at += 1
+        if word.dynamic:
+            unread = True
+            continue
+        if name == "parallel":
+            return False, True
+        spec = _FIND_PREFIXES.get(name)
+        if spec is None:
+            return False, unread
+        flags, valued, operands = spec
+        xargs = xargs or name == "xargs"
+        while at < len(words):
+            text = words[at].text
+            if words[at].dynamic:
+                unread = True
+                at += 1
+            elif name in ("env", "sudo", "doas") and re.match(r"[A-Za-z_]\w*=", text):
+                at += 1
+            elif text in flags or re.fullmatch(r"-\d+", text) or (
+                    name == "env" and text.startswith("--chdir=")):
+                at += 1
+            elif text in valued:
+                unread = unread or (at + 1 < len(words) and words[at + 1].dynamic)
+                at += 2
+            elif (text.startswith("-") and not text.startswith("--") and len(text) > 2
+                  and text[:2] in valued):
+                at += 1
+            elif text.startswith("-") and text != "-":
+                return False, unread
+            else:
+                break
+        at += operands
+    # `xargs` adds words of its own, with `-I` too (`xargs -I X find X -type f -delete`).
+    return True, unread or xargs
+
+
+def _find_looks(args) -> bool:
+    """The words read like a `find`'s: a primary it has, or a deleting action."""
+    return any(word.text in _FIND_ARITY or word.text in _FIND_DELETES or word.text in _FIND_RUNS
+               or _FIND_NEWER.fullmatch(word.text) for word in args)
+
+
+def _find_in(words):
+    """`(find words, understood)` for the `find` a command runs, or None. A `find` after a
+    program the rule does not know counts when what follows reads like a `find`'s words, and
+    so does a command word built at run time (`$F . -type f -delete`)."""
+    names = [os.path.basename(_SHELL_QUOTING.sub("", word.text)).casefold() for word in words]
+    at = next((index for index, name in enumerate(names)
+               if name in _FIND_HEADS and not words[index].dynamic), None)
+    if at is None:
+        if words and words[0].dynamic and _find_looks(words[1:]):
+            return list(words), False
+        return None
+    if at == 0:
+        return list(words), True
+    understood, unread = _find_prefix(words[:at])
+    if not understood and not _find_looks(words[at + 1:]):
+        return None
+    # `xargs` and `parallel` add words of their own, and a word built at run time before the
+    # `find` may say where it runs: one such word stands for them.
+    return list(words[at:]) + ([pg_shell.Word("-$@", dynamic=True)] if unread else []), understood
+
+
+def _find_cd_through_link(operand: str, bases) -> bool:
+    """`cd operand`, from any of `bases`, goes through a link, or goes up from a folder that is
+    reached by a link: the shell (without `-P`) drops the link's name at `..`, `_landings`
+    resolves the folder first and lands elsewhere (`cd ../lnk/..`)."""
+    operand = os.path.expanduser(operand)
+    for base in bases:
+        if not base:
+            continue
+        try:
+            real_base = os.path.realpath(str(base))
+            joined = os.path.join(real_base, operand)
+            if (os.path.normpath(joined) != os.path.realpath(joined)
+                    or (str(base) != real_base and ".." in operand.split("/"))):
+                return True
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+def _find_cwd_unsettled(lines, bases=()) -> bool:
+    """The line changes directory in a way `_landings` does not follow exactly: `popd`, a
+    bare `pushd`, two operands (zsh `cd old new`), `-`, `-1`, `+1`, `~-`, `~name`, a word
+    built at run time, a folder reached through a link (`_find_cd_through_link`, from any of
+    `bases`), or a `cd` that is not the command itself (`builtin cd ..`, `eval 'cd ..'`,
+    `trap 'cd ..' DEBUG`)."""
+    cds = pg_parser.verbs.CD_COMMANDS
+    for words in lines:
+        if not words:
+            continue
+        names = [os.path.basename(_SHELL_QUOTING.sub("", word.text)) for word in words]
+        if names[0] in cds:
+            operands = [word for word in words[1:] if word.text not in ("-L", "-P", "-e", "-@", "--", "-n")]
+            if (names[0] == "popd" or len(operands) > 1 or (names[0] == "pushd" and not operands)
+                    or any(word.dynamic or re.match(r"[-+]", word.text) or "[" in word.text
+                           or (word.text.startswith("~") and word.text != "~" and not word.text.startswith("~/"))
+                           or _find_cd_through_link(word.text, bases)
+                           for word in operands)):
+                return True
+        elif names[0] in _FIND_CD_CARRIERS:
+            if any(name in cds for name in names[1:]) or (
+                    names[0] in ("eval", "source", ".", "trap")
+                    and any(_FIND_CD_WORD.search(word.text) for word in words[1:])):
+                return True
+    return False
+
+
+def _unansi(text: str) -> str:
+    """The text a `$'...'` word becomes (`$"..."` as it is written); other text as it is."""
+    if text.startswith('$"') and text.endswith('"') and len(text) >= 3:
+        return text[2:-1]
+    if not (text.startswith("$'") and text.endswith("'") and len(text) >= 3):
+        return text
+
+    def one(match):
+        code = match.group(1)
+        try:
+            if code[0] in "xuU":
+                return chr(int(code[1:], 16))
+            if code[0].isdigit():
+                return chr(int(code, 8) & 0xFF)
+        except ValueError:
+            return match.group(0)
+        return _ANSI_ESCAPES.get(code, match.group(0))
+    return re.sub(r"\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|.)", one,
+                  text[2:-1], flags=re.DOTALL)
+
+
+def _find_flat(text: str) -> list:
+    """What a command prints, read as the line it may be fed to a shell as: its words run
+    together (`echo 'find . -type f -delete'` is `echo find . -type f -delete`), and a
+    heredoc's body."""
+    segments, lexed = _lexed(text)
+    if not lexed:
+        return [text]
+    found = []
+    for segment in segments:
+        found += _find_joined(segment)
+    return found
+
+
+def _find_joined(segment) -> list:
+    """A command's words run together, with and without its name, as printed by `echo -e` or
+    `printf` (a backslash escape read as the shell reads `$'...'`); and its heredoc bodies."""
+    texts = [word.text for word in segment.words]
+    rest = texts[1:]
+    if texts and os.path.basename(texts[0]) in ("echo", "printf", "print"):
+        # What `echo` and `printf` print: no flags, no format, and each word apart as well.
+        while rest and rest[0].startswith("-"):
+            rest = rest[1:]
+        if texts[0] != "echo" and rest and "%" in rest[0]:
+            rest = rest[1:]
+        joined = [" ".join(rest)] + rest
+    else:
+        joined = [" ".join(texts), " ".join(rest)]
+    joined += [_unansi("$'" + text.replace("'", "\\'") + "'") for text in joined if "\\" in text]
+    return joined + [body for body, _expands in segment.heredocs]
+
+
+def _find_handed_code(segments, index, words) -> list:
+    """Text the command hands to a shell, `eval` or a wrapper that `_inline_code_texts` does
+    not give: any word with a blank in it (a tab too), a `$'...'` word as the shell reads it,
+    the operands of `eval` run together, a substitution's output, and what the command
+    before a pipe prints, with its heredoc."""
+    # Any word with a blank in it and a deleting word, whatever the command: it may be code
+    # (`awk 'BEGIN{system("…")}'`, `env -S"…"`). Also with a glued option or `NAME=` removed.
+    texts = []
+    for word in segments[index].words:
+        raw = _unansi(word.text)
+        if re.search(r"\s", raw) and _FIND_DELETING.search(raw):
+            texts += [raw, re.sub(r"^(?:-[A-Za-z]|--[\w-]+=|\w+=)", "", raw)]
+            if "\\" in raw:  # as `printf` and `echo -e` print it
+                texts.append(_unansi("$'" + raw.replace("'", "\\'") + "'"))
+    names = [os.path.basename(_SHELL_QUOTING.sub("", word.text)) for word in words]
+    if not any(name not in _FIND_HEADS and (
+            _is_runner(name) or name in _WRAPPERS or name in _EXECUTORS or name in ("trap", "busybox"))
+            for name in names):
+        return texts
+    texts += [_unansi(word.text) for word in words
+             if re.search(r"\s", word.text) or word.text.startswith("$'")]
+    if "eval" in names:
+        texts.append(" ".join(_unansi(word.text) for word in words[names.index("eval") + 1:]))
+    for inner in segments[index].substitutions:
+        texts += _find_flat(inner) if inner else []
+    if segments[index].piped and index:
+        texts += _find_joined(segments[index - 1])
+    return texts
+
+
+def _find_spares(words, base, files, folders, understood=True, assigned=frozenset()) -> bool:
+    """The `find` in `words`, run from `base`, has no deleting action, or one that takes no
+    file of Package Guard's:
+
+    - no folder it may search holds one or is inside one of the guard's folders. Every
+      word that is not an option may be a folder to search (bfs takes them after the
+      expression too), and the working directory is one unless a folder is the first
+      word; or
+    - its tests are joined by "and" only and, after tests this hook knows (`_FIND_TESTS`),
+      come to `-type d` (find deletes a directory only when it is empty) or to a name or
+      path test whose pattern matches none of them.
+
+    A `find` is spared only when the hook understands all of it. A word it cannot read as
+    a plain literal (built at run time, `{}` under `xargs -I{}`, a glob, a bracket, a
+    `~name`), an option that follows links, a program the `find` runs, a program before it
+    that `_FIND_PREFIXES` does not know (`understood` is False) and an action that may be
+    hidden (`_find_reads`) can each make it search or delete somewhere else: none is
+    spared. `base` is False when the line changes directory to a place its text does not
+    settle: a relative folder then counts as holding the guard's files."""
+    args = words[1:]
+    texts = [word.text for word in args]
+    starts, implicit, deletes, acts, runs = _find_reads(args, assigned)
+    if not (deletes or acts):
+        return True
+    if (not understood or acts or runs or any(word.dynamic or "{}" in word.text for word in args)
+            or any(_FIND_FOLLOWS.fullmatch(text) for text in texts)):
+        return False
+    # `~/x` both as the shell expands it and, for a quoted `~`, as a folder of that name.
+    typed = []
+    for word in starts:
+        text = _find_start(word)
+        if text is None:
+            return False
+        typed += dict.fromkeys((text, os.path.expanduser(text)))
+    # With no folder first, the working directory is searched: `find , -delete` too.
+    if implicit:
+        typed.insert(0, ".")
+    held = []
+    for text in typed:
+        if base is False and not os.path.isabs(text):
+            held.append((text, None))
+            continue
+        try:
+            real = os.path.realpath(os.path.join(str(base or "."), text))
+        except (OSError, ValueError):
+            return False
+        stem = real.casefold().rstrip(os.sep) + os.sep
+        if (any((path.casefold() + os.sep).startswith(stem) for path in files)
+                or any(stem.startswith(kept.casefold().rstrip(os.sep) + os.sep) for kept in folders)):
+            held.append((text, real))
+    if not held:
+        return True
+    if _FIND_BREAKS & set(texts):
+        return False
+    # Only the guard's files below a folder it searches can go.
+    stems = tuple(real.casefold().rstrip(os.sep) + os.sep for _text, real in held if real)
+    if len(stems) == len(held):
+        files = [path for path in files if (path.casefold() + os.sep).startswith(stems)]
+    at = next(index for index, text in enumerate(texts) if text.startswith("-"))
+    while at < len(texts):
+        text, value = texts[at], texts[at + 1] if at + 1 < len(texts) else ""
+        if text == "-type" and value == "d":
+            return True
+        if text in _FIND_GLOBS:
+            fold = text.startswith("-i")
+            seen = (_find_shown(held, files) if "path" in text or "whole" in text
+                    else {os.path.basename(path) for path in files})
+            if value.isascii() and _FIND_PLAIN.fullmatch(value) and not any(
+                    not each.isascii() or fnmatch.fnmatchcase(
+                        each.lower() if fold else each, value.lower() if fold else value)
+                    for each in seen):
+                return True
+            at += 2
+        elif text in _FIND_TESTS:
+            at += 1 + _FIND_TESTS[text]
+        else:
+            return False
+    return False
+
+
+def _find_deletes_guard(command: str, cwd, root, plugin, depth: int = 0) -> bool:
+    """A `find` on the line may delete and is not spared (`_find_spares`): the line is refused
+    unless the hook understands the whole of it. Every command of the line is read, whatever
+    stands before its `find` (`_find_in`), inside a substitution and in code the line hands a
+    shell (`_find_handed_code`), from the working directory and each folder the line changes
+    into. A directory change `_landings` does not follow exactly (`_find_cwd_unsettled`), a
+    program before the `find` that `_FIND_PREFIXES` does not know, a link made on the same
+    line and a line the lexer cannot read, with a `find` and a deleting word in its text,
+    give no pass."""
+    command = command.replace("\\\n", "")
+    text = _SHELL_QUOTING.sub("", command)
+    if not re.search(r"find|bfs|[$`]|-delete|-rm", text, re.IGNORECASE):
+        return False
+    segments, lexed = _lexed(command)
+    if not lexed or depth > 4:
+        # A deleting word in text that is not read: whatever the program is called.
+        return bool(_FIND_DELETING.search(command) or (
+            re.search(r"\b(?:g?find|bfs)\b", text, re.IGNORECASE)
+            and re.search(r"\$['\"]|\\x[0-9a-fA-F]|\\[0-7]{3}", command)))
+    base = cwd or (None if plugin else root)
+    bases = [where for where in [base] + _landings(command, base) if where] or [None]
+    lines = [pg_shell.strip_keywords(pg_shell.strip_assignments(segment.words)[1]) for segment in segments]
+    # `cd "$X"`, `cd -`, `popd` and the like land where the text does not say: `cwd` is False
+    # for code that runs after one.
+    if cwd is False or _find_cwd_unsettled(lines, bases):
+        bases.append(False)
+    # A variable the line sets to something that may be an option (`A=-delete`, `A=$X`), or a
+    # loop variable over such words; a link the line makes may lead anywhere.
+    assigned = {match.group(1) for match in _ASSIGNED.finditer(text)
+                if not re.fullmatch(r"[\w./~][^$`]*", match.group(2))} | {
+        name for name, items in re.findall(r"\bfor\s+(\w+)\s+in\s+([^;\n]*)", command)
+        if re.search(r"(?:^|\s)[\"']?(?:-|\$')", items)}
+    # Names the line may set otherwise: `read A`, `printf -v A`, `${A:=x}`; and any name when
+    # it runs code the hook does not read.
+    for match in re.finditer(r"\b(?:read|mapfile|readarray|getopts|select)\b([^;&|\n]*)", text):
+        assigned.update(re.findall(r"[A-Za-z_]\w*", match.group(1)))
+    assigned.update(re.findall(r"printf\s+-v\s+([A-Za-z_]\w*)", text))
+    assigned.update(re.findall(r"\$\{([A-Za-z_]\w*):?=", text))
+    if any(words and os.path.basename(words[0].text) in ("source", ".", "eval") for words in lines):
+        assigned = _AllNames()
+    linked = any("ln" in [os.path.basename(word.text) for word in words[:3]] for words in lines)
+    owned, code = None, list(_inline_code_texts(command))
+    for index, (segment, words) in enumerate(zip(segments, lines)):
+        code += segment.substitutions + _find_handed_code(segments, index, words)
+        found = _find_in(words)
+        if found is None:
+            # A deleting word of find's own in a command that is not a `find` the hook reads:
+            # a copy or link of find under another name, a name built by a glob or a brace.
+            if any(word.text in _FIND_DELETES for word in words):
+                return True
+            continue
+        find, understood = found
+        if not any(_find_reads(find[1:], assigned)[2:4]):
+            continue
+        owned = owned or _guard_owned(root, plugin)
+        if not all(_find_spares(find, where, *owned, understood and not linked, assigned)
+                   for where in bases):
+            return True
+    return any(inner and _find_deletes_guard(inner, where, root, plugin, depth + 1)
+               for inner in code for where in bases)
+
 
 def _links_to_guard(words, base, folders, owns):
     """A path on the line that is, links followed, inside the guard's folders, or a copy of
@@ -8037,6 +8580,9 @@ def _evaluate(event: dict, root, seen: dict) -> dict | None:
             "change it only through: "
             f"{store.cli_command(root, '<approve|decline|undecline|revoke>', '<review-id> ...')}",
         )
+    # A `find` that deletes names no path of the guard's and runs no program.
+    if _find_deletes_guard(command, shell_cwd, root, plugin):
+        return _decision("deny", _FIND_REFUSAL)
 
     if chain is None:
         place = _cd_into_guard(command, shell_cwd, root, plugin)
